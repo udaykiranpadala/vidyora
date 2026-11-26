@@ -30,14 +30,10 @@ export default function Timer({ totalSeconds, questionKey, onExpire, className =
     }
     setSecondsLeft(initialSecs);
     hasExpiredRef.current = false;
-  }, [questionKey, totalSeconds]);
 
-  useEffect(() => {
-    if (secondsLeft <= 0) {
-      if (!hasExpiredRef.current) {
-        hasExpiredRef.current = true;
-        onExpireRef.current();
-      }
+    if (initialSecs <= 0) {
+      hasExpiredRef.current = true;
+      onExpireRef.current();
       return;
     }
 
@@ -49,7 +45,7 @@ export default function Timer({ totalSeconds, questionKey, onExpire, className =
         } catch (e) {
           console.error(e);
         }
-        
+
         if (nextVal <= 0) {
           clearInterval(interval);
           if (!hasExpiredRef.current) {
@@ -62,7 +58,7 @@ export default function Timer({ totalSeconds, questionKey, onExpire, className =
       });
     }, 1000);
     return () => clearInterval(interval);
-  }, [questionKey, secondsLeft]);
+  }, [questionKey, totalSeconds]);
 
   const h = Math.floor(secondsLeft / 3600);
   const m = Math.floor((secondsLeft % 3600) / 60);

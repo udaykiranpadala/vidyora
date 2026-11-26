@@ -13,14 +13,25 @@ export default function ExamResults() {
   const [expandedId, setExpandedId] = useState(null);
   const [expandedQuestionKeys, setExpandedQuestionKeys] = useState(new Set());
 
-  // Search & Filter State
+  // Search & Filter State (server-paginated for 100-500+ students)
   const [searchTerm, setSearchTerm] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all"); // "all" | "completed" | "in_progress"
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 25;
 
   // Deletion State
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(searchTerm.trim());
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(t);
+  }, [searchTerm]);
 
   const toggleQuestionExpand = (attemptId, questionId) => {
     const key = `${attemptId}_${questionId}`;
@@ -39,7 +50,14 @@ export default function ExamResults() {
     setLoading(true);
     setErrorMsg("");
     api
-      .get(`/exams/${examId}/results`)
+      .get(`/exams/${examId}/results`, {
+        params: {
+          page,
+          limit: PAGE_SIZE,
+          status: statusFilter,
+          search: debouncedSearch,
+        },
+      })
       .then((res) => setData(res.data))
       .catch((err) => {
         console.error("Failed to load results:", err);
@@ -50,7 +68,7 @@ export default function ExamResults() {
 
   useEffect(() => {
     fetchResults();
-  }, [examId]);
+  }, [examId, page, statusFilter, debouncedSearch]);
 
   const [successMsg, setSuccessMsg] = useState("");
 
@@ -120,25 +138,13 @@ export default function ExamResults() {
     );
   }
 
-  const { exam = {}, questions = [], attempts = [] } = data;
+  const { exam = {}, questions = [], attempts = [], counts, pagination } = data;
   const maxScore = questions.reduce((sum, q) => sum + (q.totalPoints || 0), 0);
-
-  // Search & Filter Candidates
-  const filteredAttempts = attempts.filter((attempt) => {
-    const term = searchTerm.toLowerCase().trim();
-    const matchesSearch =
-      !term ||
-      (attempt.candidateName || "").toLowerCase().includes(term) ||
-      (attempt.candidateRollNumber || "").toLowerCase().includes(term) ||
-      (attempt.candidateBranch || "").toLowerCase().includes(term) ||
-      (attempt.candidateSection || "").toLowerCase().includes(term) ||
-      (attempt.candidateYear || "").toLowerCase().includes(term);
-
-    const matchesStatus =
-      statusFilter === "all" || attempt.status === statusFilter;
-
-    return matchesSearch && matchesStatus;
-  });
+  const totalCount = counts?.total ?? attempts.length;
+  const completedCount = counts?.completed ?? attempts.filter(a => a.status === "completed").length;
+  const inProgressCount = counts?.inProgress ?? attempts.filter(a => a.status !== "completed").length;
+  const totalPages = pagination?.totalPages ?? 1;
+  const filteredAttempts = attempts;
 
   return (
     <div className="min-h-screen bg-paper font-expert text-ink">
@@ -181,15 +187,15 @@ export default function ExamResults() {
 
         {/* Overview Stats */}
         <div className="flex flex-wrap items-center gap-4 text-sm mb-6 bg-card border border-line p-4 rounded-2xl">
-          <span className="text-ink/80 font-semibold">{attempts.length} Candidate{attempts.length !== 1 && "s"} Total</span>
+          <span className="text-ink/80 font-semibold">{totalCount} Candidate{totalCount !== 1 && "s"} Total</span>
           <span className="h-4 w-px bg-line" />
           <span className="inline-flex items-center gap-1.5 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 px-2.5 py-1 rounded-full text-xs font-semibold">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" />
-            {attempts.filter(a => a.status === "completed").length} Completed
+            {completedCount} Completed
           </span>
           <span className="inline-flex items-center gap-1.5 bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 px-2.5 py-1 rounded-full text-xs font-semibold">
             <span className="w-1.5 h-1.5 rounded-full bg-amber-400 inline-block" />
-            {attempts.filter(a => a.status !== "completed").length} Incomplete / In-Progress
+            {inProgressCount} Incomplete / In-Progress
           </span>
           <span className="h-4 w-px bg-line" />
           <span className="text-ink/80 font-mono text-xs font-semibold">Max score {maxScore} pts</span>
@@ -222,12 +228,12 @@ export default function ExamResults() {
           <div className="flex items-center gap-2 w-full sm:w-auto">
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
               className="px-3 py-2.5 bg-surface border border-line rounded-xl text-xs font-semibold text-ink outline-none cursor-pointer"
             >
-              <option value="all">All Statuses ({attempts.length})</option>
-              <option value="completed">Completed ({attempts.filter(a => a.status === "completed").length})</option>
-              <option value="in_progress">Incomplete ({attempts.filter(a => a.status !== "completed").length})</option>
+              <option value="all">All Statuses ({totalCount})</option>
+              <option value="completed">Completed ({completedCount})</option>
+              <option value="in_progress">Incomplete ({inProgressCount})</option>
             </select>
           </div>
         </div>
@@ -435,6 +441,32 @@ export default function ExamResults() {
                 )}
               </div>
             ))}
+          </div>
+        )}
+
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between mt-6 pt-4 border-t border-line text-xs">
+            <span className="text-ink-secondary font-mono">
+              Page {page} of {totalPages} ({pagination?.total ?? filteredAttempts.length} matching)
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-3 py-1.5 rounded-lg border border-line bg-surface text-ink font-semibold disabled:opacity-40 cursor-pointer"
+              >
+                ← Previous
+              </button>
+              <button
+                type="button"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="px-3 py-1.5 rounded-lg border border-line bg-surface text-ink font-semibold disabled:opacity-40 cursor-pointer"
+              >
+                Next →
+              </button>
+            </div>
           </div>
         )}
       </main>

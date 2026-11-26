@@ -3,8 +3,7 @@ import Question from "../models/Question.js";
 
 // Helper: confirms the exam exists and belongs to this organizer
 const assertOwnsExam = async (examId, organizerId) => {
-  const exam = await Exam.findOne({ _id: examId, organizer: organizerId });
-  return exam;
+  return Exam.exists({ _id: examId, organizer: organizerId });
 };
 
 // Add a question (MCQ or coding) to an exam
@@ -80,8 +79,7 @@ export const addQuestion = async (req, res) => {
       order: currentCount,
     });
 
-    exam.questions.push(question._id);
-    await exam.save();
+    await Exam.updateOne({ _id: examId }, { $push: { questions: question._id } });
 
     res.status(201).json({ question });
   } catch (err) {
@@ -143,16 +141,20 @@ export const deleteQuestion = async (req, res) => {
       return res.status(404).json({ message: "Question not found" });
     }
 
-    exam.questions = exam.questions.filter(
-      (qId) => qId.toString() !== questionId
-    );
-    await exam.save();
+    await Exam.updateOne({ _id: examId }, { $pull: { questions: questionId } });
 
-    // Re-sequence remaining questions so order has no gaps
-    const remaining = await Question.find({ exam: examId }).sort({ order: 1 });
-    await Promise.all(
-      remaining.map((q, idx) => Question.updateOne({ _id: q._id }, { order: idx }))
-    );
+    // Re-sequence remaining questions in a single bulkWrite
+    const remaining = await Question.find({ exam: examId }).sort({ order: 1 }).select("_id").lean();
+    if (remaining.length > 0) {
+      await Question.bulkWrite(
+        remaining.map((q, idx) => ({
+          updateOne: {
+            filter: { _id: q._id },
+            update: { $set: { order: idx } },
+          },
+        }))
+      );
+    }
 
     res.json({ message: "Question deleted" });
   } catch (err) {
@@ -171,14 +173,18 @@ export const reorderQuestions = async (req, res) => {
       return res.status(404).json({ message: "Exam not found" });
     }
 
-    await Promise.all(
-      orderedQuestionIds.map((qId, idx) =>
-        Question.updateOne({ _id: qId, exam: examId }, { order: idx })
-      )
-    );
+    if (Array.isArray(orderedQuestionIds) && orderedQuestionIds.length > 0) {
+      await Question.bulkWrite(
+        orderedQuestionIds.map((qId, idx) => ({
+          updateOne: {
+            filter: { _id: qId, exam: examId },
+            update: { $set: { order: idx } },
+          },
+        }))
+      );
+    }
 
-    exam.questions = orderedQuestionIds;
-    await exam.save();
+    await Exam.updateOne({ _id: examId }, { $set: { questions: orderedQuestionIds } });
 
     res.json({ message: "Order updated" });
   } catch (err) {

@@ -39,6 +39,7 @@ export const getMyExams = async (req, res) => {
   try {
     const exams = await Exam.find({ organizer: req.organizerId })
       .sort({ createdAt: -1 })
+      .select("-settings.landingPage -settings.instructions -questions")
       .lean();
 
     if (exams.length === 0) {
@@ -90,7 +91,7 @@ export const getExamById = async (req, res) => {
       return res.status(404).json({ message: "Exam not found" });
     }
 
-    const questions = await Question.find({ exam: exam._id }).sort({ order: 1 });
+    const questions = await Question.find({ exam: exam._id }).sort({ order: 1 }).lean();
 
     res.json({ exam, questions });
   } catch (err) {

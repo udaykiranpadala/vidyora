@@ -1,16 +1,27 @@
 import axios from "axios";
+import http from "http";
+import https from "https";
 import { exec } from "child_process";
 import fs from "fs";
 import path from "path";
 import os from "os";
 
-// Concurrency limiter / semaphore to protect the 512MB Render container
+// Shared HTTP/HTTPS agents with Keep-Alive to prevent ephemeral port exhaustion under concurrency
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 25, keepAliveMsecs: 30000 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 25, keepAliveMsecs: 30000 });
+const judge0Http = axios.create({ httpAgent, httpsAgent });
+
+// Concurrency limiter / semaphore with bounded queue & queue wait timeout to protect Render RAM
 class ExecutionLimiter {
-  constructor(maxConcurrent = 2, maxQueue = 10) {
+  constructor(maxConcurrent = 4, maxQueue = 40, queueTimeoutMs = 20000) {
     this.maxConcurrent = maxConcurrent;
     this.maxQueue = maxQueue;
+    this.queueTimeoutMs = queueTimeoutMs;
     this.active = 0;
     this.queue = [];
+    this.totalCompleted = 0;
+    this.totalRejected = 0;
+    this.totalTimedOut = 0;
   }
 
   async acquire() {
@@ -20,6 +31,7 @@ class ExecutionLimiter {
     }
 
     if (this.queue.length >= this.maxQueue) {
+      this.totalRejected++;
       const err = new Error("Execution capacity reached. Server is currently grading other submissions. Please try again in a few seconds.");
       err.status = 429;
       err.code = "ERR_CONCURRENCY_LIMIT";
@@ -27,17 +39,34 @@ class ExecutionLimiter {
     }
 
     return new Promise((resolve, reject) => {
-      this.queue.push({ resolve, reject });
+      const waiter = { resolve, reject, timer: null, settled: false };
+      waiter.timer = setTimeout(() => {
+        if (waiter.settled) return;
+        waiter.settled = true;
+        const idx = this.queue.indexOf(waiter);
+        if (idx !== -1) this.queue.splice(idx, 1);
+        this.totalTimedOut++;
+        const err = new Error("Execution queue wait timed out under heavy load. Please retry in a few seconds.");
+        err.status = 429;
+        err.code = "ERR_CONCURRENCY_LIMIT";
+        reject(err);
+      }, this.queueTimeoutMs);
+
+      this.queue.push(waiter);
     });
   }
 
   release() {
-    if (this.queue.length > 0) {
+    this.totalCompleted++;
+    while (this.queue.length > 0) {
       const next = this.queue.shift();
+      if (next.settled) continue;
+      next.settled = true;
+      if (next.timer) clearTimeout(next.timer);
       next.resolve(() => this.release());
-    } else {
-      this.active = Math.max(0, this.active - 1);
+      return;
     }
+    this.active = Math.max(0, this.active - 1);
   }
 
   getStatus() {
@@ -46,13 +75,17 @@ class ExecutionLimiter {
       queued: this.queue.length,
       maxConcurrent: this.maxConcurrent,
       maxQueue: this.maxQueue,
+      totalCompleted: this.totalCompleted,
+      totalRejected: this.totalRejected,
+      totalTimedOut: this.totalTimedOut,
     };
   }
 }
 
 const limiter = new ExecutionLimiter(
-  parseInt(process.env.MAX_CONCURRENT_EXECUTIONS, 10) || 2,
-  parseInt(process.env.MAX_EXECUTION_QUEUE, 10) || 10
+  parseInt(process.env.MAX_CONCURRENT_EXECUTIONS, 10) || 4,
+  parseInt(process.env.MAX_EXECUTION_QUEUE, 10) || 40,
+  parseInt(process.env.MAX_EXECUTION_QUEUE_WAIT_MS, 10) || 20000
 );
 
 export const getExecutionStatus = () => limiter.getStatus();
@@ -290,13 +323,42 @@ const executeBounded = async (sourceCode, languageId, testCases, rawLanguageName
   }
 
   let postRes;
+  const maxPostRetries = 2;
+
+  const postWithRetry = async (url, headers, timeoutMs) => {
+    for (let attempt = 0; attempt <= maxPostRetries; attempt++) {
+      try {
+        return await judge0Http.post(
+          `${url}/submissions/batch?base64_encoded=true`,
+          { submissions },
+          { headers, timeout: timeoutMs }
+        );
+      } catch (err) {
+        const status = err.response?.status;
+        if ((status === 429 || status === 503) && attempt < maxPostRetries) {
+          const retryAfter = parseInt(err.response?.headers?.["retry-after"], 10);
+          const backoffMs = Math.min(
+            4000,
+            (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 700 * (attempt + 1)) +
+              Math.floor(Math.random() * 250)
+          );
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+
+  const make429Error = () => {
+    const rateErr = new Error("Compiler provider rate limit reached. Please retry in a few seconds.");
+    rateErr.status = 429;
+    rateErr.code = "ERR_UPSTREAM_RATE_LIMIT";
+    return rateErr;
+  };
 
   try {
-    postRes = await axios.post(
-      `${activeApiUrl}/submissions/batch?base64_encoded=true`,
-      { submissions },
-      { headers: activeHeaders, timeout: 7000 }
-    );
+    postRes = await postWithRetry(activeApiUrl, activeHeaders, 8000);
   } catch (err) {
     // Check for HTTP 422 Client Validation Error
     if (err.response && err.response.status === 422) {
@@ -321,7 +383,12 @@ const executeBounded = async (sourceCode, languageId, testCases, rawLanguageName
       };
     }
 
-    // If active URL was local and failed, switch to public Judge0 cloud engine
+    // Do NOT treat upstream 429 rate-limit as unreachable host
+    if (err.response && err.response.status === 429) {
+      throw make429Error();
+    }
+
+    // If active URL was local and failed (connection error), switch to public Judge0 cloud engine
     if (!activeApiUrl.includes("ce.judge0.com")) {
       console.warn(`Local Judge0 at ${activeApiUrl} unreachable. Enabling 5-minute cooldown and switching to Public Judge0 (ce.judge0.com)...`);
       localJudge0UnreachableUntil = Date.now() + LOCAL_PROBE_COOLDOWN_MS;
@@ -329,11 +396,7 @@ const executeBounded = async (sourceCode, languageId, testCases, rawLanguageName
       activeHeaders = { "Content-Type": "application/json" };
 
       try {
-        postRes = await axios.post(
-          `https://ce.judge0.com/submissions/batch?base64_encoded=true`,
-          { submissions },
-          { headers: activeHeaders, timeout: 10000 }
-        );
+        postRes = await postWithRetry("https://ce.judge0.com", activeHeaders, 10000);
       } catch (cloudErr) {
         if (cloudErr.response && cloudErr.response.status === 422) {
           console.warn("[Judge0 Public] Returned 422. Returning controlled error.");
@@ -355,6 +418,9 @@ const executeBounded = async (sourceCode, languageId, testCases, rawLanguageName
             compileError: "Submission parameters unprocessable (HTTP 422).",
           };
         }
+        if (cloudErr.response && cloudErr.response.status === 429) {
+          throw make429Error();
+        }
 
         console.warn(`Public Judge0 failed (${cloudErr.message}). Attempting safe fallback...`);
         return await runLocallyFallback(sourceCode, rawLanguageName, boundedTestCases);
@@ -374,24 +440,25 @@ const executeBounded = async (sourceCode, languageId, testCases, rawLanguageName
     throw new Error("Failed to retrieve execution tokens from compiler service.");
   }
 
-  // 2. Bounded polling (Max 15 attempts with gentle backoff, max ~20s total)
+  // 2. Bounded polling with strict finite wall-clock budget (max 15 attempts or 22s)
   let allFinished = false;
   let pollResults = [];
   let attempts = 0;
   const maxAttempts = 15;
-  let pollDelayMs = 1000;
+  const pollDeadline = Date.now() + 22000;
+  let pollDelayMs = 600;
 
-  while (!allFinished && attempts < maxAttempts) {
+  while (!allFinished && attempts < maxAttempts && Date.now() < pollDeadline) {
     attempts++;
     try {
-      const getRes = await axios.get(`${activeApiUrl}/submissions/batch`, {
+      const getRes = await judge0Http.get(`${activeApiUrl}/submissions/batch`, {
         params: {
           tokens: submissionTokens.join(","),
           base64_encoded: "true",
           fields: "status_id,status,stdout,stderr,compile_output,time,memory,exit_code",
         },
         headers: activeHeaders,
-        timeout: 8000,
+        timeout: 6000,
       });
 
       const subs = Array.isArray(getRes.data)
@@ -407,11 +474,12 @@ const executeBounded = async (sourceCode, languageId, testCases, rawLanguageName
 
       if (!allFinished) {
         await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
-        pollDelayMs = Math.min(2000, pollDelayMs + 200);
+        pollDelayMs = Math.min(2000, pollDelayMs + 250);
       }
     } catch (pollErr) {
-      if (attempts >= maxAttempts) break;
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      if (attempts >= maxAttempts || Date.now() >= pollDeadline) break;
+      const is429 = pollErr.response?.status === 429;
+      await new Promise((resolve) => setTimeout(resolve, is429 ? 2000 : 1000));
     }
   }
 

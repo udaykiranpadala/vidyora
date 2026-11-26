@@ -8,17 +8,19 @@ const connectDB = async () => {
   }
 
   try {
-    // Sized conservatively for Render Free tier (512MB RAM).
-    // Prevents socket buffer bloat and connection exhaustion while supporting high async I/O.
+    const maxPoolSize = parseInt(process.env.MONGO_MAX_POOL_SIZE, 10) || 25;
+    const minPoolSize = parseInt(process.env.MONGO_MIN_POOL_SIZE, 10) || 2;
+
+    // Sized for Render Free tier (512MB RAM) while supporting 100-150 concurrent student requests
     await mongoose.connect(process.env.MONGO_URI, {
-      maxPoolSize: 10,
-      minPoolSize: 2,
+      maxPoolSize,
+      minPoolSize,
       maxIdleTimeMS: 30000,
       serverSelectionTimeoutMS: 5000,
       socketTimeoutMS: 30000,
     });
     isConnected = true;
-    console.log("✅ MongoDB connected (Production Pool Optimized: min 2, max 10)");
+    console.log(`✅ MongoDB connected (Production Pool Optimized: min ${minPoolSize}, max ${maxPoolSize})`);
   } catch (err) {
     console.error("❌ MongoDB connection failed:", err.message);
     process.exit(1);

@@ -20,5 +20,7 @@ const otpSchema = new mongoose.Schema({
   },
 });
 
+otpSchema.index({ email: 1, otp: 1 });
+
 const Otp = mongoose.model("Otp", otpSchema);
 export default Otp;

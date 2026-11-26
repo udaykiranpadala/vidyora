@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import compression from "compression";
 import dotenv from "dotenv";
+import mongoose from "mongoose";
 import connectDB, { disconnectDB } from "./config/db.js";
 import authRoutes from "./routes/authRoutes.js";
 import examRoutes from "./routes/examRoutes.js";
@@ -12,8 +13,9 @@ import { getExecutionStatus } from "./utils/judge0.js";
 dotenv.config();
 
 const app = express();
+app.disable("x-powered-by");
 
-app.use(compression());
+app.use(compression({ threshold: 1024, level: 4 }));
 
 const allowedOrigins = process.env.FRONTEND_URL
   ? process.env.FRONTEND_URL.split(",").map((url) => url.trim().replace(/\/+$/, ""))
@@ -42,9 +44,49 @@ app.use(
 app.use(express.json({ limit: "500kb" }));
 app.use(express.urlencoded({ limit: "500kb", extended: true }));
 
-// Health check with memory observability and execution status
+// Lightweight O(1)-memory rolling runtime metrics for observability
+const LATENCY_RING_SIZE = 500;
+const latencyRing = new Float64Array(LATENCY_RING_SIZE);
+let latencyIdx = 0;
+let latencyCount = 0;
+let activeRequests = 0;
+let totalRequests = 0;
+let serverErrorCount = 0;
+let timeoutErrorCount = 0;
+
+app.use((req, res, next) => {
+  if (req.path === "/api/health") return next();
+  activeRequests++;
+  totalRequests++;
+  const start = process.hrtime.bigint();
+  let counted = false;
+  const finish = () => {
+    if (counted) return;
+    counted = true;
+    activeRequests = Math.max(0, activeRequests - 1);
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    latencyRing[latencyIdx] = ms;
+    latencyIdx = (latencyIdx + 1) % LATENCY_RING_SIZE;
+    if (latencyCount < LATENCY_RING_SIZE) latencyCount++;
+    if (res.statusCode >= 500) serverErrorCount++;
+    if (res.statusCode === 408 || res.statusCode === 504) timeoutErrorCount++;
+  };
+  res.on("finish", finish);
+  res.on("close", finish);
+  next();
+});
+
+const computeLatencyPercentiles = () => {
+  if (latencyCount === 0) return { p50Ms: 0, p95Ms: 0, p99Ms: 0 };
+  const sample = Array.from(latencyRing.subarray(0, latencyCount)).sort((a, b) => a - b);
+  const pick = (p) => Math.round(sample[Math.min(sample.length - 1, Math.floor(p * (sample.length - 1)))] * 100) / 100;
+  return { p50Ms: pick(0.5), p95Ms: pick(0.95), p99Ms: pick(0.99) };
+};
+
+// Health check with memory observability, DB pool state, and execution status
 app.get("/api/health", (req, res) => {
   const mem = process.memoryUsage();
+  const cpu = process.cpuUsage();
   res.json({
     status: "ok",
     message: "Exam platform API is running",
@@ -53,6 +95,21 @@ app.get("/api/health", (req, res) => {
       rss: Math.round(mem.rss / 1024 / 1024),
       heapUsed: Math.round(mem.heapUsed / 1024 / 1024),
       heapTotal: Math.round(mem.heapTotal / 1024 / 1024),
+      external: Math.round(mem.external / 1024 / 1024),
+    },
+    cpuMs: {
+      user: Math.round(cpu.user / 1000),
+      system: Math.round(cpu.system / 1000),
+    },
+    requests: {
+      active: activeRequests,
+      total: totalRequests,
+      serverErrors: serverErrorCount,
+      timeouts: timeoutErrorCount,
+      ...computeLatencyPercentiles(),
+    },
+    db: {
+      readyState: mongoose.connection.readyState,
     },
     execution: getExecutionStatus(),
   });
@@ -83,6 +140,10 @@ connectDB().then(() => {
     console.log(`🚀 Server running on http://${HOST}:${PORT}`);
     console.log(`📊 Memory baseline: RSS ${Math.round(mem.rss / 1024 / 1024)}MB | Heap ${Math.round(mem.heapUsed / 1024 / 1024)}MB`);
   });
+  // Align Node HTTP keep-alive with Render's reverse proxy (>60s) to prevent 502 connection reset races
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 35000;
 }).catch((err) => {
   console.error("Failed to start server due to database connection error:", err.message);
   process.exit(1);

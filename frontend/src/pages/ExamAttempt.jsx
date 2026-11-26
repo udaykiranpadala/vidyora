@@ -121,11 +121,48 @@ export default function ExamAttempt() {
   // Time & Session tracking refs
   const questionStartTime = useRef(Date.now());
   const autoSaveTimerRef = useRef(null);
+  const backupTimerRef = useRef(null);
   const editorRef = useRef(null);
   const submitAnswerDraftRef = useRef(null);
+  const questionCacheRef = useRef(new Map());
+  const initialLoadedRef = useRef(false);
+  const dirtyQuestionRef = useRef(false);
+  const isSubmittingRef = useRef(false);
+  const finishingRef = useRef(false);
+  const answersRef = useRef([]);
+  const latestStateRef = useRef({
+    question: null,
+    code: "",
+    language: "python",
+    selectedOption: null,
+  });
+  const warningsRef = useRef(0);
+  const examMetaRef = useRef({
+    examTitleState: "",
+    examAccessCode: "",
+    isLeaderboardPublished: false,
+  });
+  const [questionLoading, setQuestionLoading] = useState(false);
   const timeWarningShownCountRef = useRef(
     parseInt(sessionStorage.getItem(`time_warning_shown_${attemptId}`) || "0", 10)
   );
+
+  // Keep refs synchronized for stable callbacks and intervals without listener thrashing
+  useEffect(() => {
+    answersRef.current = answers;
+  }, [answers]);
+
+  useEffect(() => {
+    latestStateRef.current = { question, code, language, selectedOption };
+  }, [question, code, language, selectedOption]);
+
+  useEffect(() => {
+    warningsRef.current = warnings;
+  }, [warnings]);
+
+  useEffect(() => {
+    examMetaRef.current = { examTitleState, examAccessCode, isLeaderboardPublished };
+  }, [examTitleState, examAccessCode, isLeaderboardPublished]);
 
   // Sync Monaco editor theme with app theme
   useEffect(() => {
@@ -139,12 +176,13 @@ export default function ExamAttempt() {
     return () => clearTimeout(timer);
   }, [securityModalMsg]);
 
-  // Sync online state
+  // Sync online state using a ref to always invoke the latest syncLocalBackup
+  const syncLocalBackupRef = useRef(null);
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
       setAutoSaveStatus("Syncing local changes...");
-      syncLocalBackup();
+      syncLocalBackupRef.current?.();
     };
     const handleOffline = () => {
       setIsOnline(false);
@@ -174,109 +212,106 @@ export default function ExamAttempt() {
   }, [attemptId, isLobby]);
 
   // Offline local backups
-  const getLocalBackupKey = () => `exam_attempt_backup_${attemptId}`;
+  const getLocalBackupKey = useCallback(() => `exam_attempt_backup_${attemptId}`, [attemptId]);
 
-  const saveLocalBackup = useCallback((activeCode, mcqOpt, mcqOptsList) => {
-    if (!question) return;
-    try {
-      const backupData = JSON.parse(localStorage.getItem(getLocalBackupKey())) || {};
-      backupData[question._id] = {
-        code: activeCode,
-        language,
-        selectedOption: mcqOpt,
-        selectedOptions: mcqOptsList,
-        timestamp: Date.now()
-      };
-      localStorage.setItem(getLocalBackupKey(), JSON.stringify(backupData));
-      setAutoSaveStatus("Saved locally");
-    } catch (e) {
-      console.error("Local backup write failed", e);
-    }
-  }, [attemptId, question, language]);
+  const clearQuestionFromLocalBackup = useCallback(
+    (qId) => {
+      if (!qId) return;
+      try {
+        const key = getLocalBackupKey();
+        const backupData = JSON.parse(localStorage.getItem(key)) || {};
+        if (backupData[qId]) {
+          delete backupData[qId];
+          if (Object.keys(backupData).length === 0) {
+            localStorage.removeItem(key);
+          } else {
+            localStorage.setItem(key, JSON.stringify(backupData));
+          }
+        }
+      } catch (_) {}
+    },
+    [getLocalBackupKey]
+  );
 
-  const syncLocalBackup = async () => {
+  const saveLocalBackup = useCallback(
+    (activeCode, mcqOpt, mcqOptsList, activeLang) => {
+      const q = latestStateRef.current.question;
+      if (!q) return;
+      try {
+        const key = getLocalBackupKey();
+        const backupData = JSON.parse(localStorage.getItem(key)) || {};
+        backupData[q._id] = {
+          type: q.type,
+          code: activeCode,
+          language: activeLang ?? latestStateRef.current.language,
+          selectedOption: mcqOpt,
+          selectedOptions: mcqOptsList,
+          timestamp: Date.now(),
+        };
+        localStorage.setItem(key, JSON.stringify(backupData));
+        setAutoSaveStatus("Unsaved changes (local backup)");
+      } catch (e) {
+        console.error("Local backup write failed", e);
+      }
+    },
+    [getLocalBackupKey]
+  );
+
+  const scheduleLocalBackup = useCallback(
+    (activeCode, mcqOpt, mcqOptsList, activeLang) => {
+      if (backupTimerRef.current) clearTimeout(backupTimerRef.current);
+      backupTimerRef.current = setTimeout(() => {
+        saveLocalBackup(activeCode, mcqOpt, mcqOptsList, activeLang);
+      }, 300);
+    },
+    [saveLocalBackup]
+  );
+
+  const syncLocalBackup = useCallback(async () => {
     try {
-      const backupData = JSON.parse(localStorage.getItem(getLocalBackupKey()));
+      const key = getLocalBackupKey();
+      const backupData = JSON.parse(localStorage.getItem(key));
       if (!backupData || Object.keys(backupData).length === 0) {
         setAutoSaveStatus("Saved");
         return;
       }
 
-      // Sync each unsaved question to the backend
-      for (const questionId of Object.keys(backupData)) {
-        const item = backupData[questionId];
+      for (const qId of Object.keys(backupData)) {
+        const item = backupData[qId];
+        const qType = item.type || (item.code !== undefined && item.code !== "" ? "coding" : "mcq");
         await attemptApi.submitAnswer(attemptId, {
-          questionId,
-          type: item.code ? "coding" : "mcq",
-          selectedOptionIndex: item.selectedOption,
-          code: item.code,
-          language: item.language,
-          timeTakenSeconds: 5, // mock time
+          questionId: qId,
+          type: qType,
+          selectedOptionIndex: qType === "mcq" ? item.selectedOption : null,
+          code: qType === "coding" ? item.code || "" : "",
+          language: qType === "coding" ? item.language || "python" : "",
+          timeTakenSeconds: 5,
           autoSubmitted: false,
+          isDraft: qType === "coding",
         });
       }
 
-      localStorage.removeItem(getLocalBackupKey());
+      localStorage.removeItem(key);
       setAutoSaveStatus("Synced to Cloud");
       setTimeout(() => setAutoSaveStatus("Saved"), 3000);
     } catch (err) {
       console.error("Auto sync back failed", err);
       setAutoSaveStatus("Offline backup retained");
     }
-  };
+  }, [attemptId, getLocalBackupKey]);
 
-  // Load question and exam state
-  const loadQuestion = useCallback(async (idx) => {
-    setLoading(true);
-    setSelectedOption(null);
-    setSelectedOptions([]);
-    setRunResults(null);
-    setSelectedTestCaseIdx(0);
-    setSubmitError("");
-    try {
-      const res = await attemptApi.getQuestion(attemptId, idx);
-      const { question: q, totalQuestions: t, settings: s, startedAt: start, answers: ans, questionList: ql, questionRemainingTimes: qrt, tabSwitchCount, fullscreenExitCount, pasteAttemptCount, candidateName: cName, candidateRollNumber: cRoll, candidateYear: cYear, candidateBranch: cBranch, candidateSection: cSec } = res.data;
-      
-      if (cName) setCandidateNameState(cName);
-      if (cRoll) setCandidateRollNumberState(cRoll);
-      if (cYear) setCandidateYearState(cYear);
-      if (cBranch) setCandidateBranchState(cBranch);
-      if (cSec) setCandidateSectionState(cSec);
-      
-      // Initialize remaining timers from backend to localStorage FIRST before setting active states to avoid race conditions
-      if (qrt) {
-        Object.entries(qrt).forEach(([qId, secs]) => {
-          localStorage.setItem(`timer_left_${qId}`, String(secs));
-        });
-      }
+  syncLocalBackupRef.current = syncLocalBackup;
+
+  const applyQuestionState = useCallback(
+    (q, idx, currentAnswers) => {
+      let localBackup = {};
+      try {
+        localBackup = JSON.parse(localStorage.getItem(getLocalBackupKey())) || {};
+      } catch (_) {}
+      const backupItem = localBackup[q._id];
+      const answeredRecord = currentAnswers.find((a) => a.question === q._id);
 
       setQuestion(q);
-      setTotalQuestions(t);
-      setSettings(s);
-      setStartedAt(start);
-      setAnswers(ans);
-      setQuestionList(ql || []);
-      setWarnings((tabSwitchCount || 0) + (fullscreenExitCount || 0) + (pasteAttemptCount || 0));
-
-      // Calculate global time left
-      if (start && s.duration) {
-        const elapsed = (Date.now() - new Date(start).getTime()) / 1000;
-        let remaining = s.duration * 60 - elapsed;
-        
-        if (res.data.endAt) {
-          const absoluteRemaining = (new Date(res.data.endAt).getTime() - Date.now()) / 1000;
-          remaining = Math.min(remaining, absoluteRemaining);
-        }
-        
-        setGlobalTimeLeft(Math.max(0, Math.round(remaining)));
-      }
-
-      // Restore previous response (from backend or local storage)
-      const localBackup = JSON.parse(localStorage.getItem(getLocalBackupKey())) || {};
-      const backupItem = localBackup[q._id];
-
-      const answeredRecord = ans.find((a) => a.question === q._id);
-
       if (q.type === "mcq") {
         if (backupItem && backupItem.selectedOption !== undefined) {
           setSelectedOption(backupItem.selectedOption);
@@ -287,7 +322,8 @@ export default function ExamAttempt() {
         }
       } else {
         const allowedLangs = q.allowedLanguages || ["python"];
-        const lastSelectedLang = backupItem?.language || answeredRecord?.language || allowedLangs[0] || "python";
+        const lastSelectedLang =
+          backupItem?.language || answeredRecord?.language || allowedLangs[0] || "python";
         setLanguage(lastSelectedLang);
 
         if (backupItem && backupItem.code !== undefined) {
@@ -299,21 +335,114 @@ export default function ExamAttempt() {
         }
       }
 
+      dirtyQuestionRef.current = Boolean(backupItem);
       questionStartTime.current = Date.now();
       setVisitedQuestions((prev) => {
+        if (prev.has(idx)) return prev;
         const next = new Set(prev);
         next.add(idx);
         return next;
       });
-    } catch (err) {
-      console.error(err);
-      if (err.response?.status === 403) {
-        navigate(`/exam-complete`);
+    },
+    [getLocalBackupKey]
+  );
+
+  // Load question and exam state (caches visited questions in memory to avoid redundant fetches & remounts)
+  const loadQuestion = useCallback(
+    async (idx) => {
+      setSelectedOption(null);
+      setSelectedOptions([]);
+      setRunResults(null);
+      setSelectedTestCaseIdx(0);
+      setSubmitError("");
+
+      // Fast path: question already cached in session memory -> 0 API calls, 0ms switch
+      if (initialLoadedRef.current && questionCacheRef.current.has(idx)) {
+        applyQuestionState(questionCacheRef.current.get(idx), idx, answersRef.current);
+        setLoading(false);
+        setQuestionLoading(false);
+        return;
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [attemptId, navigate]);
+
+      if (!initialLoadedRef.current) {
+        setLoading(true);
+      } else {
+        setQuestionLoading(true);
+      }
+
+      try {
+        const res = await attemptApi.getQuestion(attemptId, idx);
+        const {
+          question: q,
+          totalQuestions: t,
+          settings: s,
+          startedAt: start,
+          answers: ans,
+          questionList: ql,
+          questionRemainingTimes: qrt,
+          tabSwitchCount,
+          fullscreenExitCount,
+          pasteAttemptCount,
+          candidateName: cName,
+          candidateRollNumber: cRoll,
+          candidateYear: cYear,
+          candidateBranch: cBranch,
+          candidateSection: cSec,
+        } = res.data;
+
+        questionCacheRef.current.set(idx, q);
+
+        if (!initialLoadedRef.current) {
+          if (cName) setCandidateNameState(cName);
+          if (cRoll) setCandidateRollNumberState(cRoll);
+          if (cYear) setCandidateYearState(cYear);
+          if (cBranch) setCandidateBranchState(cBranch);
+          if (cSec) setCandidateSectionState(cSec);
+
+          if (qrt) {
+            Object.entries(qrt).forEach(([qId, secs]) => {
+              localStorage.setItem(`timer_left_${qId}`, String(secs));
+            });
+          }
+
+          setTotalQuestions(t);
+          setSettings(s);
+          setStartedAt(start);
+          setAnswers(ans);
+          answersRef.current = ans;
+          setQuestionList(ql || []);
+          setWarnings(
+            (tabSwitchCount || 0) + (fullscreenExitCount || 0) + (pasteAttemptCount || 0)
+          );
+
+          if (start && s.duration) {
+            const elapsed = (Date.now() - new Date(start).getTime()) / 1000;
+            let remaining = s.duration * 60 - elapsed;
+
+            if (res.data.endAt) {
+              const absoluteRemaining =
+                (new Date(res.data.endAt).getTime() - Date.now()) / 1000;
+              remaining = Math.min(remaining, absoluteRemaining);
+            }
+
+            setGlobalTimeLeft(Math.max(0, Math.round(remaining)));
+          }
+          initialLoadedRef.current = true;
+        }
+
+        applyQuestionState(q, idx, initialLoadedRef.current ? answersRef.current : ans);
+      } catch (err) {
+        console.error(err);
+        if (err.response?.status === 403) {
+          navigate(`/exam-complete`);
+        }
+      } finally {
+        setLoading(false);
+        setQuestionLoading(false);
+      }
+    },
+    [attemptId, navigate, applyQuestionState]
+  );
 
   const formatLobbyTime = (secs) => {
     const h = Math.floor(secs / 3600);
@@ -508,58 +637,91 @@ export default function ExamAttempt() {
     return () => clearInterval(timer);
   }, [loading, settings.enableTimeWarning, settings.timeWarningMinutes, settings.timeWarningCount, attemptId]);
 
-  // Auto-Save interval
+  // Stable Auto-Save interval (does NOT reset on keystrokes; only fires when answer is dirty)
   useEffect(() => {
-    if (loading || !question) return;
+    if (loading || isLobby) return;
     autoSaveTimerRef.current = setInterval(() => {
-      if (!isOnline) return;
+      if (!isOnline || !dirtyQuestionRef.current || isSubmittingRef.current) return;
+      const { question: q, code: c, language: lang, selectedOption: selOpt } = latestStateRef.current;
+      if (!q) return;
+
       setAutoSaveStatus("Saving...");
-      
       const timeTakenSeconds = Math.round((Date.now() - questionStartTime.current) / 1000);
       let remainingSeconds = undefined;
-      if (question) {
-        const localSecs = localStorage.getItem(`timer_left_${question._id}`);
-        if (localSecs !== null) {
-          remainingSeconds = parseInt(localSecs, 10);
-        }
+      const localSecs = localStorage.getItem(`timer_left_${q._id}`);
+      if (localSecs !== null) {
+        remainingSeconds = parseInt(localSecs, 10);
       }
 
-      attemptApi.submitAnswer(attemptId, {
-        questionId: question._id,
-        type: question.type,
-        selectedOptionIndex: question.type === "mcq" ? selectedOption : null,
-        code: question.type === "coding" ? code : "",
-        language: question.type === "coding" ? language : "",
-        timeTakenSeconds,
-        autoSubmitted: false,
-        isDraft: true,
-        remainingSeconds,
-      }).then(() => {
-        setAutoSaveStatus("Saved");
-      }).catch(() => {
-        setAutoSaveStatus("Saving failed");
-      });
-    }, 60000); // Background database sync every 60s (prevents DB overload while local storage saves instantly)
+      attemptApi
+        .submitAnswer(attemptId, {
+          questionId: q._id,
+          type: q.type,
+          selectedOptionIndex: q.type === "mcq" ? selOpt : null,
+          code: q.type === "coding" ? c : "",
+          language: q.type === "coding" ? lang : "",
+          timeTakenSeconds,
+          autoSubmitted: false,
+          isDraft: true,
+          remainingSeconds,
+        })
+        .then(() => {
+          dirtyQuestionRef.current = false;
+          clearQuestionFromLocalBackup(q._id);
+          setAnswers((prev) => {
+            const next = [...prev];
+            const idx = next.findIndex((a) => a.question === q._id);
+            const record = {
+              question: q._id,
+              type: q.type,
+              selectedOptionIndex: q.type === "mcq" ? selOpt : null,
+              code: q.type === "coding" ? c : "",
+              language: q.type === "coding" ? lang : "",
+            };
+            if (idx > -1) next[idx] = { ...next[idx], ...record };
+            else next.push(record);
+            return next;
+          });
+          setAutoSaveStatus("Saved");
+        })
+        .catch(() => {
+          setAutoSaveStatus("Saving failed");
+        });
+    }, 45000);
 
     return () => clearInterval(autoSaveTimerRef.current);
-  }, [loading, question, code, language, selectedOption, isOnline, attemptId]);
+  }, [loading, isLobby, isOnline, attemptId, clearQuestionFromLocalBackup]);
 
   const handleGlobalTimerExpire = async () => {
+    if (finishingRef.current) return;
+    finishingRef.current = true;
     setAutoSaveStatus("Timer expired. Submitting...");
     try {
+      if (isOnline && dirtyQuestionRef.current && latestStateRef.current.question) {
+        await submitAnswerDraft(false, true).catch(() => {});
+      }
       await attemptApi.complete(attemptId);
-      navigate("/exam-complete", { state: { examTitle: examTitleState, autoSubmitted: true, accessCode: examAccessCode, isLeaderboardPublished } });
+      localStorage.removeItem(getLocalBackupKey());
+      navigate("/exam-complete", {
+        state: {
+          examTitle: examTitleState,
+          autoSubmitted: true,
+          accessCode: examAccessCode,
+          isLeaderboardPublished,
+        },
+      });
     } catch {
       navigate("/exam-complete", { state: { accessCode: examAccessCode, isLeaderboardPublished } });
     }
   };
 
   const submitAnswerDraft = async (goNext = true, isDraftNavigation = false) => {
-    if (!question) return;
+    if (!question || isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
     setSubmitting(true);
     setSubmitError("");
     setAutoSaveStatus("Saving...");
-    
+
     const timeTakenSeconds = Math.round((Date.now() - questionStartTime.current) / 1000);
     let remainingSeconds = undefined;
     const localSecs = localStorage.getItem(`timer_left_${question._id}`);
@@ -578,11 +740,13 @@ export default function ExamAttempt() {
           timeTakenSeconds,
           autoSubmitted: false,
           isDraft: isDraftNavigation,
-          remainingSeconds
+          remainingSeconds,
         });
+        dirtyQuestionRef.current = false;
+        clearQuestionFromLocalBackup(question._id);
         setAutoSaveStatus("Saved");
       } else {
-        saveLocalBackup(code, selectedOption, selectedOptions);
+        saveLocalBackup(code, selectedOption, selectedOptions, language);
       }
 
       // Update local answers copy to keep navigator state updated
@@ -594,10 +758,10 @@ export default function ExamAttempt() {
           type: question.type,
           selectedOptionIndex: selectedOption,
           code,
-          language
+          language,
         };
         if (idx > -1) {
-          next[idx] = record;
+          next[idx] = { ...next[idx], ...record };
         } else {
           next.push(record);
         }
@@ -609,9 +773,13 @@ export default function ExamAttempt() {
       }
     } catch (err) {
       console.error(err);
-      setSubmitError(err.response?.data?.message || "An error occurred while saving your answer. Please try again.");
+      saveLocalBackup(code, selectedOption, selectedOptions, language);
+      setSubmitError(
+        err.response?.data?.message || "An error occurred while saving your answer. Please try again."
+      );
       setAutoSaveStatus("Error Saving");
     } finally {
+      isSubmittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -639,10 +807,12 @@ export default function ExamAttempt() {
   const handlePrevQuestion = async () => {
     const prevIdx = questionIndex - 1;
     if (prevIdx >= 0 && question) {
-      try {
-        await submitAnswerDraft(false, true);
-      } catch (e) {
-        console.error("Failed to save draft on prev question:", e);
+      if (dirtyQuestionRef.current || settings.enablePerQuestionTimer) {
+        try {
+          await submitAnswerDraft(false, true);
+        } catch (e) {
+          console.error("Failed to save draft on prev question:", e);
+        }
       }
       setQuestionIndex(prevIdx);
     }
@@ -650,10 +820,12 @@ export default function ExamAttempt() {
 
   const handleNavigateToQuestion = async (idx) => {
     if (idx === questionIndex || !question) return;
-    try {
-      await submitAnswerDraft(false, true);
-    } catch (e) {
-      console.error("Failed to save draft on navigation:", e);
+    if (dirtyQuestionRef.current || settings.enablePerQuestionTimer) {
+      try {
+        await submitAnswerDraft(false, true);
+      } catch (e) {
+        console.error("Failed to save draft on navigation:", e);
+      }
     }
     setQuestionIndex(idx);
   };
@@ -685,35 +857,59 @@ export default function ExamAttempt() {
   };
 
   const finishExam = async () => {
+    if (finishingRef.current) return;
+    finishingRef.current = true;
     setShowReviewModal(false);
     setLoading(true);
     try {
+      if (isOnline && dirtyQuestionRef.current && latestStateRef.current.question) {
+        await submitAnswerDraft(false, false);
+      }
+      await syncLocalBackup();
       await attemptApi.complete(attemptId);
       localStorage.removeItem(getLocalBackupKey());
-      navigate("/exam-complete", { state: { examTitle: examTitleState, accessCode: examAccessCode, isLeaderboardPublished } });
+      navigate("/exam-complete", {
+        state: {
+          examTitle: examTitleState,
+          accessCode: examAccessCode,
+          isLeaderboardPublished,
+        },
+      });
     } catch {
+      finishingRef.current = false;
       setSubmitError("Failed to finalize exam submission. Please check connection.");
       setLoading(false);
     }
   };
 
-  // Anti-Cheat Events
-  const triggerAntiCheatWarning = useCallback(async (type, msg) => {
-    try {
-      const res = await attemptApi.logEvent(attemptId, type);
-      const totalWarnings = res.data.totalWarnings || (warnings + 1);
-      setWarnings(totalWarnings);
+  // Anti-Cheat Events (stable callback — uses refs so listeners are never churned)
+  const triggerAntiCheatWarning = useCallback(
+    async (type, msg) => {
+      try {
+        const res = await attemptApi.logEvent(attemptId, type);
+        const totalWarnings = res.data.totalWarnings || warningsRef.current + 1;
+        setWarnings(totalWarnings);
 
-      if (res.data.autoSubmitted) {
-        navigate("/exam-complete", { state: { examTitle: examTitleState, autoSubmitted: true, accessCode: examAccessCode, isLeaderboardPublished } });
-        return;
+        if (res.data.autoSubmitted) {
+          const meta = examMetaRef.current;
+          navigate("/exam-complete", {
+            state: {
+              examTitle: meta.examTitleState,
+              autoSubmitted: true,
+              accessCode: meta.examAccessCode,
+              isLeaderboardPublished: meta.isLeaderboardPublished,
+            },
+          });
+          return;
+        }
+
+        setSecurityModalMsg(msg + ` (Warning ${totalWarnings} / ${settings.warningLimit || 3})`);
+      } catch {
+        console.error("Anti-cheat sync failed");
       }
-
-      setSecurityModalMsg(msg + ` (Warning ${totalWarnings} / ${settings.warningLimit || 3})`);
-    } catch {
-      console.error("Anti-cheat sync failed");
-    }
-  }, [attemptId, warnings, settings.warningLimit, navigate, examAccessCode, isLeaderboardPublished, examTitleState]);
+    },
+    [attemptId, settings.warningLimit, navigate]
+  );
 
   // Request Fullscreen helper
   const requestFullscreenMode = () => {
@@ -1211,7 +1407,12 @@ export default function ExamAttempt() {
           )}
 
         {/* Content Area */}
-        <main className="flex-1 flex flex-col overflow-hidden bg-paper">
+        <main className="flex-1 flex flex-col overflow-hidden bg-paper relative">
+          {questionLoading && (
+            <div className="absolute inset-0 z-30 bg-paper/70 backdrop-blur-[1px] flex items-center justify-center">
+              <LightningLoader fullScreen={false} text="LOADING QUESTION..." size="sm" />
+            </div>
+          )}
           
           {/* Question Meta Header */}
           <div className="bg-surface border-b border-line px-6 py-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
@@ -1282,7 +1483,11 @@ export default function ExamAttempt() {
                       <button
                         key={idx}
                         disabled={isQuestionTimeExpired}
-                        onClick={() => setSelectedOption(targetOptionIndex)}
+                        onClick={() => {
+                          dirtyQuestionRef.current = true;
+                          setSelectedOption(targetOptionIndex);
+                          scheduleLocalBackup(code, targetOptionIndex, selectedOptions, language);
+                        }}
                         className={`text-left px-5 py-4 rounded-xl border transition-all flex items-center gap-4 ${
                           isQuestionTimeExpired 
                             ? "opacity-60 border-line bg-surface cursor-not-allowed" 
@@ -1331,7 +1536,11 @@ export default function ExamAttempt() {
                   </Button>
                   <Button
                     variant="secondary"
-                    onClick={() => setSelectedOption(null)}
+                    onClick={() => {
+                      dirtyQuestionRef.current = true;
+                      setSelectedOption(null);
+                      scheduleLocalBackup(code, null, selectedOptions, language);
+                    }}
                     disabled={selectedOption === null || isQuestionTimeExpired}
                     className="px-4 text-xs"
                   >
@@ -1481,7 +1690,12 @@ export default function ExamAttempt() {
                   <div className="flex items-center gap-2 flex-wrap">
                     <select
                       value={language}
-                      onChange={(e) => setLanguage(e.target.value)}
+                      onChange={(e) => {
+                        const newLang = e.target.value;
+                        dirtyQuestionRef.current = true;
+                        setLanguage(newLang);
+                        scheduleLocalBackup(code, null, [], newLang);
+                      }}
                       className="text-xs border border-line rounded-lg px-2.5 py-1.5 bg-card text-ink font-semibold"
                     >
                       {question.allowedLanguages.map((lang) => (
@@ -1581,8 +1795,10 @@ export default function ExamAttempt() {
                     language={MONACO_LANG_MAP[language] || "plaintext"}
                     value={code}
                     onChange={(val) => {
-                      setCode(val ?? "");
-                      saveLocalBackup(val ?? "", null, []);
+                      const nextCode = val ?? "";
+                      dirtyQuestionRef.current = true;
+                      setCode(nextCode);
+                      scheduleLocalBackup(nextCode, null, [], language);
                     }}
                     onMount={handleEditorMount}
                     theme={editorTheme}

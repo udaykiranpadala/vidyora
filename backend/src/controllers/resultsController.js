@@ -1,42 +1,128 @@
+import mongoose from "mongoose";
 import Exam from "../models/Exam.js";
 import Attempt from "../models/Attempt.js";
 import Question from "../models/Question.js";
 
-// Organizer-only: detailed results for every candidate in this exam
+const escapeRegex = (str) => (str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Organizer-only: detailed or paginated summary results for candidates in this exam
 export const getExamResults = async (req, res) => {
   try {
     const { examId } = req.params;
-    const exam = await Exam.findOne({ _id: examId, organizer: req.organizerId });
+    if (!mongoose.Types.ObjectId.isValid(examId)) {
+      return res.status(404).json({ message: "Exam not found" });
+    }
+
+    const exam = await Exam.findOne({ _id: examId, organizer: req.organizerId })
+      .select("-settings.landingPage -settings.instructions")
+      .lean();
+
     if (!exam) {
       return res.status(404).json({ message: "Exam not found" });
     }
 
-    // Fetch all attempts — completed first (sorted by score desc, time asc), then in_progress
-    const completedAttempts = await Attempt.find({ exam: examId, status: "completed" })
-      .sort({ totalScore: -1, totalTimeSeconds: 1 })
-      .lean();
+    const isSummary = req.query.summary === "1" || req.query.summary === "true";
+    const hasPagination = req.query.page !== undefined || req.query.limit !== undefined;
+    const statusFilter = req.query.status || "all";
+    const searchTerm = (req.query.search || "").trim();
 
-    const inProgressAttempts = await Attempt.find({ exam: examId, status: "in_progress" })
-      .sort({ createdAt: 1 })
-      .lean();
+    const attemptProjection = isSummary
+      ? "_id candidateName candidateRollNumber candidateYear candidateSection candidateBranch totalScore totalTimeSeconds tabSwitchCount fullscreenExitCount pasteAttemptCount status startedAt completedAt createdAt"
+      : "-questionRemainingTimes -questionOrder -attemptKey";
+
+    const questionProjection = isSummary
+      ? "_id type title totalPoints order"
+      : "_id type title statement totalPoints order options";
+
+    // Always compute exact status counts via fast index-covered countDocuments
+    const [completedCount, inProgressCount, questions] = await Promise.all([
+      Attempt.countDocuments({ exam: examId, status: "completed" }),
+      Attempt.countDocuments({ exam: examId, status: "in_progress" }),
+      Question.find({ exam: examId })
+        .sort({ order: 1 })
+        .select(questionProjection)
+        .lean(),
+    ]);
+
+    const counts = {
+      total: completedCount + inProgressCount,
+      completed: completedCount,
+      inProgress: inProgressCount,
+    };
+
+    if (hasPagination) {
+      const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+      const skip = (page - 1) * limit;
+
+      const query = { exam: examId };
+      if (statusFilter === "completed" || statusFilter === "in_progress") {
+        query.status = statusFilter;
+      }
+      if (searchTerm) {
+        const re = new RegExp(escapeRegex(searchTerm), "i");
+        query.$or = [
+          { candidateName: re },
+          { candidateRollNumber: re },
+          { candidateBranch: re },
+          { candidateSection: re },
+          { candidateYear: re },
+        ];
+      }
+
+      const [filteredTotal, attempts] = await Promise.all([
+        Attempt.countDocuments(query),
+        Attempt.find(query)
+          .sort({ status: 1, totalScore: -1, totalTimeSeconds: 1, createdAt: 1 })
+          .skip(skip)
+          .limit(limit)
+          .select(attemptProjection)
+          .lean(),
+      ]);
+
+      return res.json({
+        exam,
+        questions,
+        attempts,
+        counts,
+        pagination: {
+          page,
+          limit,
+          total: filteredTotal,
+          totalPages: Math.max(1, Math.ceil(filteredTotal / limit)),
+        },
+      });
+    }
+
+    // Legacy non-paginated response (still lean & projected to save memory)
+    const [completedAttempts, inProgressAttempts] = await Promise.all([
+      Attempt.find({ exam: examId, status: "completed" })
+        .sort({ totalScore: -1, totalTimeSeconds: 1 })
+        .select(attemptProjection)
+        .lean(),
+      Attempt.find({ exam: examId, status: "in_progress" })
+        .sort({ createdAt: 1 })
+        .select(attemptProjection)
+        .lean(),
+    ]);
 
     const attempts = [...completedAttempts, ...inProgressAttempts];
 
-    const questions = await Question.find({ exam: examId }).sort({ order: 1 }).lean();
-
-    res.json({ exam, questions, attempts });
+    res.json({ exam, questions, attempts, counts });
   } catch (err) {
-    console.error(err);
+    console.error("getExamResults error:", err.message);
     res.status(500).json({ message: "Failed to fetch results" });
   }
 };
 
-// Public: leaderboard for a closed exam, identified by access code.
+// Public: leaderboard for a closed/published exam, identified by access code.
 // Only basic ranking info - no answer content, no question details.
 export const getPublicLeaderboard = async (req, res) => {
   try {
     const { accessCode } = req.params;
-    const exam = await Exam.findOne({ accessCode: accessCode.toUpperCase() }).lean();
+    const exam = await Exam.findOne({ accessCode: accessCode.toUpperCase() })
+      .select("_id title isClosed endAt isLeaderboardPublished")
+      .lean();
     if (!exam) {
       return res.status(404).json({ message: "Exam not found" });
     }
@@ -46,6 +132,7 @@ export const getPublicLeaderboard = async (req, res) => {
       status: "completed",
     })
       .sort({ totalScore: -1, totalTimeSeconds: 1 })
+      .limit(500)
       .select("candidateName candidateRollNumber totalScore totalTimeSeconds")
       .lean();
 
@@ -57,6 +144,7 @@ export const getPublicLeaderboard = async (req, res) => {
       totalTimeSeconds: a.totalTimeSeconds,
     }));
 
+    res.set("Cache-Control", "public, max-age=5");
     res.json({
       examTitle: exam.title,
       isClosed: exam.isClosed || (exam.endAt && new Date() > new Date(exam.endAt)),
@@ -64,7 +152,7 @@ export const getPublicLeaderboard = async (req, res) => {
       leaderboard,
     });
   } catch (err) {
-    console.error(err);
+    console.error("getPublicLeaderboard error:", err.message);
     res.status(500).json({ message: "Failed to fetch leaderboard" });
   }
 };
@@ -73,23 +161,25 @@ export const getPublicLeaderboard = async (req, res) => {
 export const deleteParticipantAttempt = async (req, res) => {
   try {
     const { examId, attemptId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(examId) || !mongoose.Types.ObjectId.isValid(attemptId)) {
+      return res.status(404).json({ message: "Record not found" });
+    }
 
-    // Verify organizer owns the exam
-    const exam = await Exam.findOne({ _id: examId, organizer: req.organizerId });
-    if (!exam) {
+    const ownsExam = await Exam.exists({ _id: examId, organizer: req.organizerId });
+    if (!ownsExam) {
       return res.status(403).json({ message: "Not authorized to modify this exam or exam not found" });
     }
 
-    const attempt = await Attempt.findOne({ _id: attemptId, exam: examId });
-    if (!attempt) {
+    const deleted = await Attempt.findOneAndDelete({ _id: attemptId, exam: examId })
+      .select("_id")
+      .lean();
+    if (!deleted) {
       return res.status(404).json({ message: "Participant attempt record not found" });
     }
 
-    await Attempt.deleteOne({ _id: attemptId });
-
     res.json({ message: "Participant record deleted successfully", attemptId });
   } catch (err) {
-    console.error("Delete participant error:", err);
+    console.error("Delete participant error:", err.message);
     res.status(500).json({ message: "Failed to delete participant record" });
   }
 };

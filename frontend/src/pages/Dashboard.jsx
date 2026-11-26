@@ -78,7 +78,7 @@ export default function Dashboard() {
     setParticipantDeleting(true);
     setParticipantDeleteError("");
     try {
-      await api.delete(`/exams/${selectedExamId}/attempts/${participantDeleteTarget._id}`);
+      await examApi.deleteAttempt(selectedExamId, participantDeleteTarget._id);
       setDrillDownResults((prev) => ({
         ...prev,
         attempts: (prev?.attempts || []).filter((a) => a._id !== participantDeleteTarget._id),
@@ -131,11 +131,11 @@ export default function Dashboard() {
     return () => window.removeEventListener("click", handleOuterClick);
   }, []);
 
-  // Fetch drilldown for detailed tabs (only when user views reports or students tab)
+  // Fetch lightweight summary drilldown only when viewing the students tab
   useEffect(() => {
-    if (!selectedExamId || (activeTab !== "reports" && activeTab !== "students")) return;
+    if (!selectedExamId || activeTab !== "students") return;
     setDrillDownLoading(true);
-    examApi.getResults(selectedExamId)
+    examApi.getResults(selectedExamId, { summary: 1 })
       .then((res) => setDrillDownResults(res.data))
       .catch((err) => console.error("Drill-down results error:", err))
       .finally(() => setDrillDownLoading(false));

@@ -23,6 +23,11 @@ const answerSchema = new mongoose.Schema({
   ],
 
   pointsEarned: { type: Number, default: 0 },
+  gradingStatus: {
+    type: String,
+    enum: ["none", "pending", "graded", "failed"],
+    default: "none",
+  },
   autoSubmitted: { type: Boolean, default: false }, // true if timer ran out
   timeTakenSeconds: { type: Number, default: 0 },
 });
@@ -59,6 +64,11 @@ const attemptSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
+    },
+
+    // Deterministic unique key per (exam, candidate) for race-free atomic joinExam
+    attemptKey: {
+      type: String,
     },
 
     answers: [answerSchema],
@@ -102,9 +112,17 @@ const attemptSchema = new mongoose.Schema(
 );
 
 attemptSchema.index({ exam: 1, status: 1 });
+attemptSchema.index({ exam: 1, status: 1, createdAt: 1 });
 attemptSchema.index({ exam: 1, candidateRollNumber: 1, status: 1 });
 attemptSchema.index({ exam: 1, candidateName: 1, status: 1 });
 attemptSchema.index({ exam: 1, status: 1, totalScore: -1, totalTimeSeconds: 1 });
+attemptSchema.index(
+  { attemptKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { attemptKey: { $type: "string" } },
+  }
+);
 
 const Attempt = mongoose.model("Attempt", attemptSchema);
 export default Attempt;

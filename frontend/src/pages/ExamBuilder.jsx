@@ -96,7 +96,7 @@ export default function ExamBuilder() {
       setQuestions(examRes.data.questions);
       setBatchTag(examRes.data.exam.settings?.batchTag || "");
       
-      const resultsRes = await examApi.getResults(examId);
+      const resultsRes = await examApi.getResults(examId, { summary: 1 });
       setAttempts(resultsRes.data.attempts || []);
     } catch (err) {
       console.error("Failed to load exam details:", err);

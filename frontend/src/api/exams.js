@@ -8,7 +8,9 @@ export const examApi = {
   publish: (examId) => api.post(`/exams/${examId}/publish`),
   close: (examId) => api.post(`/exams/${examId}/close`),
   delete: (examId) => api.delete(`/exams/${examId}`),
-  getResults: (examId) => api.get(`/exams/${examId}/results`),
+  getResults: (examId, params) => api.get(`/exams/${examId}/results`, { params }),
+  deleteAttempt: (examId, attemptId) =>
+    api.delete(`/exams/${examId}/attempts/${attemptId}`),
 
   addQuestion: (examId, data) => api.post(`/exams/${examId}/questions`, data),
   updateQuestion: (examId, questionId, data) =>

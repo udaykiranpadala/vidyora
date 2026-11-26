@@ -23,10 +23,18 @@ export default function Leaderboard() {
 
   useEffect(() => {
     fetchData();
-    // poll every 10s so it updates live during/after the event
-    const interval = setInterval(fetchData, 10000);
-    return () => clearInterval(interval);
   }, [accessCode]);
+
+  useEffect(() => {
+    if (data?.isClosed) return;
+    // Poll every 15s only while exam is open and browser tab is visible
+    const interval = setInterval(() => {
+      if (!document.hidden) {
+        fetchData();
+      }
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [accessCode, data?.isClosed]);
 
   if (loading) {
     return (

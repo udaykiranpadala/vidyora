@@ -143,7 +143,9 @@ export const login = async (req, res) => {
         { username: username },
         { email: username.toLowerCase() }
       ]
-    });
+    })
+      .select("_id email username collegeName passwordHash")
+      .lean();
     if (!organizer) {
       return res.status(401).json({ message: "Invalid username or password" });
     }
@@ -418,7 +420,9 @@ export const refreshToken = async (req, res) => {
 // Validate & Retrieve Current Logged-in Organizer Profile
 export const getMe = async (req, res) => {
   try {
-    const organizer = await Organizer.findById(req.organizerId).select("-passwordHash");
+    const organizer = await Organizer.findById(req.organizerId)
+      .select("_id email username collegeName")
+      .lean();
     if (!organizer) {
       return res.status(404).json({ message: "Organizer profile not found" });
     }
