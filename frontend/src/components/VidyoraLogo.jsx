@@ -24,7 +24,6 @@ export function VidyoraLogo({
   className = "",
   showText = true,
   size = "md",
-  iconColorClass = "text-accent", // Kept for compatibility
   to = "/"
 }) {
   const iconSizes = {

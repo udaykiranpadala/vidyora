@@ -416,11 +416,18 @@ export default function ExamResults() {
                                   <div className="flex flex-col gap-2.5">
                                     <div className="flex items-center justify-between">
                                       <strong className="text-ink-secondary block uppercase text-[10px] font-bold tracking-wider">Candidate Code Response:</strong>
-                                      {answer?.language && (
-                                        <span className="text-[10px] bg-accent-soft text-accent border border-accent/20 px-2 py-0.5 rounded font-mono font-bold uppercase">
-                                          Language: {answer.language}
-                                        </span>
-                                      )}
+                                      <div className="flex items-center gap-2">
+                                        {(answer?.fileName || answer?.language?.toLowerCase() === "java") && (
+                                          <span className="text-[10px] bg-card text-ink-secondary border border-line px-2 py-0.5 rounded font-mono font-semibold">
+                                            {answer?.fileName || "solution.java"}
+                                          </span>
+                                        )}
+                                        {answer?.language && (
+                                          <span className="text-[10px] bg-accent-soft text-accent border border-accent/20 px-2 py-0.5 rounded font-mono font-bold uppercase">
+                                            Language: {answer.language}
+                                          </span>
+                                        )}
+                                      </div>
                                     </div>
                                     {answer?.code ? (
                                       <pre className="bg-[#1e1e1e] text-[#d4d4d4] dark:bg-black/40 font-mono text-[11px] p-4 rounded-xl overflow-x-auto max-h-96 whitespace-pre border border-line leading-relaxed mt-1">

@@ -14,6 +14,7 @@ const answerSchema = new mongoose.Schema({
 
   // Coding answer
   language: { type: String, default: null },
+  fileName: { type: String, default: null },
   code: { type: String, default: "" },
   testCaseResults: [
     {

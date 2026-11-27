@@ -32,7 +32,6 @@ export default function Dashboard() {
       return [];
     }
   });
-  const [loading, setLoading] = useState(() => exams.length === 0);
   const [searchQuery, setSearchQuery] = useState("");
   const [filterType, setFilterType] = useState("all"); // "all" | "draft" | "published" | "closed"
   const [selectedBatch, setSelectedBatch] = useState("All Batches");
@@ -95,15 +94,14 @@ export default function Dashboard() {
 
   const searchInputRef = useRef(null);
 
-  const loadExams = async (showSpinner = false) => {
-    if (showSpinner && exams.length === 0) setLoading(true);
+  const loadExams = async () => {
     try {
       const res = await examApi.list();
       const fetchedExams = res.data.exams || [];
       setExams(fetchedExams);
       try {
         localStorage.setItem("vidyora_cached_exams", JSON.stringify(fetchedExams));
-      } catch (_) {}
+      } catch {}
 
       if (fetchedExams.length > 0 && !selectedExamId) {
         const firstPub = fetchedExams.find((e) => e.isPublished);
@@ -111,13 +109,11 @@ export default function Dashboard() {
       }
     } catch (err) {
       console.error("Failed to load exams:", err);
-    } finally {
-      setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadExams(exams.length === 0);
+    loadExams();
   }, []);
 
   // Outer click handler to dismiss menus

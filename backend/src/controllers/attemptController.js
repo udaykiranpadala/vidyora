@@ -6,8 +6,6 @@ import { runAgainstTestCases, getExecutionStatus } from "../utils/judge0.js";
 
 const isValidObjectId = (id) => mongoose.Types.ObjectId.isValid(id);
 
-const escapeRegex = (str) => (str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 // Bounded background retry queue for coding answers that hit Judge0 capacity during a 100+ submit spike
 const MAX_PENDING_GRADING_TASKS = 200;
 const pendingGradingQueue = [];
@@ -37,7 +35,8 @@ const processPendingGradingQueue = async () => {
         const { results, totalPointsEarned } = await runAgainstTestCases(
           task.code,
           task.language,
-          task.testCases
+          task.testCases,
+          { fileName: task.fileName }
         );
         const mappedResults = results.map((r) => ({
           passed: r.passed,
@@ -343,7 +342,7 @@ export const getQuestionForAttempt = async (req, res) => {
 
     const attempt = await Attempt.findById(attemptId)
       .select(
-        "_id exam status startedAt questionOrder questionRemainingTimes answers.question answers.type answers.selectedOptionIndex answers.language answers.code answers.pointsEarned tabSwitchCount fullscreenExitCount pasteAttemptCount candidateName candidateRollNumber candidateYear candidateBranch candidateSection"
+        "_id exam status startedAt questionOrder questionRemainingTimes answers.question answers.type answers.selectedOptionIndex answers.language answers.fileName answers.code answers.pointsEarned tabSwitchCount fullscreenExitCount pasteAttemptCount candidateName candidateRollNumber candidateYear candidateBranch candidateSection"
       )
       .lean();
 
@@ -455,6 +454,7 @@ export const getQuestionForAttempt = async (req, res) => {
         type: a.type,
         selectedOptionIndex: a.selectedOptionIndex,
         language: a.language,
+        fileName: a.fileName || (normalizeLangName(a.language) === "java" ? "solution.java" : null),
         code: a.code,
         pointsEarned: a.pointsEarned,
       })),
@@ -485,7 +485,7 @@ const normalizeLangName = (lang) => {
 export const runCode = async (req, res) => {
   try {
     const { attemptId } = req.params;
-    const { questionId, code, language, customInput } = req.body;
+    const { questionId, code, language, fileName, customInput } = req.body;
 
     if (!isValidObjectId(attemptId) || !isValidObjectId(questionId)) {
       return res.status(404).json({ message: "Attempt or question not found" });
@@ -562,10 +562,15 @@ export const runCode = async (req, res) => {
       });
     }
 
+    const effectiveFileName =
+      normalizeLangName(activeLanguage) === "java" ? "solution.java" : fileName || null;
+
     let results;
     let compileError = null;
     try {
-      const runRes = await runAgainstTestCases(code, activeLanguage, testCasesToRun);
+      const runRes = await runAgainstTestCases(code, activeLanguage, testCasesToRun, {
+        fileName: effectiveFileName,
+      });
       results = runRes.results;
       compileError = runRes.compileError;
     } catch (err) {
@@ -603,6 +608,7 @@ export const submitAnswer = async (req, res) => {
       selectedOptionIndex,
       code,
       language,
+      fileName,
       timeTakenSeconds,
       autoSubmitted,
       remainingSeconds,
@@ -642,6 +648,12 @@ export const submitAnswer = async (req, res) => {
       ? Math.max(0, Number(timeTakenSeconds))
       : 0;
     const effectiveType = type || question.type;
+    const effectiveFileName =
+      effectiveType === "coding"
+        ? normalizeLangName(language) === "java"
+          ? "solution.java"
+          : fileName || null
+        : null;
 
     let pointsEarned = 0;
     let testCaseResults = [];
@@ -675,7 +687,8 @@ export const submitAnswer = async (req, res) => {
           const { results, totalPointsEarned } = await runAgainstTestCases(
             code,
             language,
-            question.testCases || []
+            question.testCases || [],
+            { fileName: effectiveFileName }
           );
           testCaseResults = results.map((r) => ({
             passed: r.passed,
@@ -709,6 +722,7 @@ export const submitAnswer = async (req, res) => {
       type: effectiveType,
       selectedOptionIndex: effectiveType === "mcq" ? selectedOptionIndex ?? null : null,
       language: effectiveType === "coding" ? language || null : null,
+      fileName: effectiveFileName,
       code: effectiveType === "coding" ? code || "" : "",
       testCaseResults: shouldUpdateGrading && effectiveType === "coding" ? testCaseResults : [],
       pointsEarned: shouldUpdateGrading ? pointsEarned : 0,
@@ -732,7 +746,7 @@ export const submitAnswer = async (req, res) => {
           timeTakenSeconds: normalizedTime,
           ...(effectiveType === "mcq"
             ? { selectedOptionIndex: selectedOptionIndex ?? null }
-            : { language: language || null, code: code || "" }),
+            : { language: language || null, fileName: effectiveFileName, code: code || "" }),
           ...(shouldUpdateGrading
             ? {
                 pointsEarned,
@@ -859,12 +873,16 @@ export const completeAttempt = async (req, res) => {
         const q = qMap.get(ans.question.toString());
         if (!q || !q.testCases || q.testCases.length === 0) continue;
 
+        const ansFileName =
+          ans.fileName || (normalizeLangName(ans.language) === "java" ? "solution.java" : null);
+
         if (queueSaturated) {
           enqueueDeferredGrading({
             attemptId,
             questionId: ans.question,
             code: ans.code,
             language: ans.language,
+            fileName: ansFileName,
             testCases: q.testCases,
           });
           gradingPending = true;
@@ -875,7 +893,8 @@ export const completeAttempt = async (req, res) => {
           const { results, totalPointsEarned } = await runAgainstTestCases(
             ans.code,
             ans.language,
-            q.testCases
+            q.testCases,
+            { fileName: ansFileName }
           );
           const mappedResults = results.map((r) => ({
             passed: r.passed,
@@ -898,6 +917,7 @@ export const completeAttempt = async (req, res) => {
             questionId: ans.question,
             code: ans.code,
             language: ans.language,
+            fileName: ansFileName,
             testCases: q.testCases,
           });
           gradingPending = true;

@@ -22,6 +22,26 @@ const MONACO_LANG_MAP = {
   rust: "rust",
 };
 
+const JAVA_FILENAME = "solution.java";
+const JAVA_STARTER_CODE = [
+  "class solution {",
+  "    public static void main(String[] args) {",
+  "",
+  "        // Write your code here",
+  "",
+  "    }",
+  "}",
+].join("\n");
+
+const isJavaLang = (lang) => (lang || "").toLowerCase().trim() === "java";
+
+const getVirtualFileName = (lang) => (isJavaLang(lang) ? JAVA_FILENAME : null);
+
+const getDefaultStarterCode = (questionObj, lang) => {
+  if (isJavaLang(lang)) return JAVA_STARTER_CODE;
+  return questionObj?.starterCode?.[lang] || "";
+};
+
 const getQuestionDisplayLabel = (item, idx, settings) => {
   const showNum = settings.showQuestionNumbers !== false;
   const showTitle = settings.showQuestionTitles !== false;
@@ -59,7 +79,6 @@ export default function ExamAttempt() {
   const [answers, setAnswers] = useState([]); // Array of existing answers
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const [startedAt, setStartedAt] = useState(null);
   const [globalTimeLeft, setGlobalTimeLeft] = useState(3600); // seconds left
 
   // Lobby States
@@ -76,30 +95,23 @@ export default function ExamAttempt() {
   // Candidate Profile State
   const [candidateNameState, setCandidateNameState] = useState("");
   const [candidateRollNumberState, setCandidateRollNumberState] = useState("");
-  const [candidateYearState, setCandidateYearState] = useState("");
-  const [candidateBranchState, setCandidateBranchState] = useState("");
-  const [candidateSectionState, setCandidateSectionState] = useState("");
 
   // MCQ State
   const [selectedOption, setSelectedOption] = useState(null);
-  const [selectedOptions, setSelectedOptions] = useState([]); // for multi-correct
 
   // Coding State
   const [code, setCode] = useState("");
   const [language, setLanguage] = useState("python");
-  const [customInput, setCustomInput] = useState("");
-  const [enableCustomInput, setEnableCustomInput] = useState(false);
   const [runResults, setRunResults] = useState(null);
   const [selectedTestCaseIdx, setSelectedTestCaseIdx] = useState(0);
   const [running, setRunning] = useState(false);
   const [consoleTab, setConsoleTab] = useState("testcases"); // "testcases" | "output"
   const [editorTheme, setEditorTheme] = useState("vs-dark");
   const [editorFontSize, setEditorFontSize] = useState(14);
-  const [wordWrap, setWordWrap] = useState("on");
   const [editorFullscreen, setEditorFullscreen] = useState(false);
   const [showMobileMap, setShowMobileMap] = useState(false);
   const [mobileCodingTab, setMobileCodingTab] = useState("problem"); // "problem" | "editor" | "console"
-  const [useSimpleEditor, setUseSimpleEditor] = useState(false);
+  const [showResetCodeModal, setShowResetCodeModal] = useState(false);
 
   const { theme } = useTheme();
 
@@ -125,6 +137,7 @@ export default function ExamAttempt() {
   const editorRef = useRef(null);
   const submitAnswerDraftRef = useRef(null);
   const questionCacheRef = useRef(new Map());
+  const codeByQuestionLangRef = useRef(new Map());
   const initialLoadedRef = useRef(false);
   const dirtyQuestionRef = useRef(false);
   const isSubmittingRef = useRef(false);
@@ -234,18 +247,25 @@ export default function ExamAttempt() {
   );
 
   const saveLocalBackup = useCallback(
-    (activeCode, mcqOpt, mcqOptsList, activeLang) => {
+    (activeCode, mcqOpt, activeLang) => {
       const q = latestStateRef.current.question;
       if (!q) return;
       try {
         const key = getLocalBackupKey();
         const backupData = JSON.parse(localStorage.getItem(key)) || {};
+        const resolvedLang = activeLang ?? latestStateRef.current.language;
+        const langMap = codeByQuestionLangRef.current.get(q._id) || {};
+        if (q.type === "coding" && resolvedLang) {
+          langMap[resolvedLang] = activeCode ?? "";
+          codeByQuestionLangRef.current.set(q._id, langMap);
+        }
         backupData[q._id] = {
           type: q.type,
           code: activeCode,
-          language: activeLang ?? latestStateRef.current.language,
+          language: resolvedLang,
+          fileName: q.type === "coding" ? getVirtualFileName(resolvedLang) : null,
+          codeByLang: q.type === "coding" ? { ...langMap } : undefined,
           selectedOption: mcqOpt,
-          selectedOptions: mcqOptsList,
           timestamp: Date.now(),
         };
         localStorage.setItem(key, JSON.stringify(backupData));
@@ -258,10 +278,10 @@ export default function ExamAttempt() {
   );
 
   const scheduleLocalBackup = useCallback(
-    (activeCode, mcqOpt, mcqOptsList, activeLang) => {
+    (activeCode, mcqOpt, activeLang) => {
       if (backupTimerRef.current) clearTimeout(backupTimerRef.current);
       backupTimerRef.current = setTimeout(() => {
-        saveLocalBackup(activeCode, mcqOpt, mcqOptsList, activeLang);
+        saveLocalBackup(activeCode, mcqOpt, activeLang);
       }, 300);
     },
     [saveLocalBackup]
@@ -279,12 +299,14 @@ export default function ExamAttempt() {
       for (const qId of Object.keys(backupData)) {
         const item = backupData[qId];
         const qType = item.type || (item.code !== undefined && item.code !== "" ? "coding" : "mcq");
+        const lang = qType === "coding" ? item.language || "python" : "";
         await attemptApi.submitAnswer(attemptId, {
           questionId: qId,
           type: qType,
           selectedOptionIndex: qType === "mcq" ? item.selectedOption : null,
           code: qType === "coding" ? item.code || "" : "",
-          language: qType === "coding" ? item.language || "python" : "",
+          language: lang,
+          fileName: qType === "coding" ? getVirtualFileName(lang) : null,
           timeTakenSeconds: 5,
           autoSubmitted: false,
           isDraft: qType === "coding",
@@ -307,7 +329,9 @@ export default function ExamAttempt() {
       let localBackup = {};
       try {
         localBackup = JSON.parse(localStorage.getItem(getLocalBackupKey())) || {};
-      } catch (_) {}
+      } catch {
+        localBackup = {};
+      }
       const backupItem = localBackup[q._id];
       const answeredRecord = currentAnswers.find((a) => a.question === q._id);
 
@@ -315,24 +339,37 @@ export default function ExamAttempt() {
       if (q.type === "mcq") {
         if (backupItem && backupItem.selectedOption !== undefined) {
           setSelectedOption(backupItem.selectedOption);
-          setSelectedOptions(backupItem.selectedOptions || []);
         } else if (answeredRecord) {
           setSelectedOption(answeredRecord.selectedOptionIndex);
-          setSelectedOptions(answeredRecord.selectedOptionsIndexList || []);
         }
       } else {
         const allowedLangs = q.allowedLanguages || ["python"];
+        const existingLangMap = codeByQuestionLangRef.current.get(q._id) || {};
+        if (answeredRecord?.language && answeredRecord.code !== undefined) {
+          if (existingLangMap[answeredRecord.language] === undefined) {
+            existingLangMap[answeredRecord.language] = answeredRecord.code;
+          }
+        }
+        if (backupItem?.codeByLang) {
+          Object.assign(existingLangMap, backupItem.codeByLang);
+        } else if (backupItem?.language && backupItem.code !== undefined) {
+          existingLangMap[backupItem.language] = backupItem.code;
+        }
+
         const lastSelectedLang =
           backupItem?.language || answeredRecord?.language || allowedLangs[0] || "python";
-        setLanguage(lastSelectedLang);
+        const resolvedCode =
+          existingLangMap[lastSelectedLang] !== undefined
+            ? existingLangMap[lastSelectedLang]
+            : answeredRecord?.language === lastSelectedLang && answeredRecord.code !== undefined
+            ? answeredRecord.code
+            : getDefaultStarterCode(q, lastSelectedLang);
 
-        if (backupItem && backupItem.code !== undefined) {
-          setCode(backupItem.code);
-        } else if (answeredRecord) {
-          setCode(answeredRecord.code);
-        } else {
-          setCode(q.starterCode?.[lastSelectedLang] || "");
-        }
+        existingLangMap[lastSelectedLang] = resolvedCode;
+        codeByQuestionLangRef.current.set(q._id, existingLangMap);
+
+        setLanguage(lastSelectedLang);
+        setCode(resolvedCode);
       }
 
       dirtyQuestionRef.current = Boolean(backupItem);
@@ -351,7 +388,6 @@ export default function ExamAttempt() {
   const loadQuestion = useCallback(
     async (idx) => {
       setSelectedOption(null);
-      setSelectedOptions([]);
       setRunResults(null);
       setSelectedTestCaseIdx(0);
       setSubmitError("");
@@ -385,9 +421,6 @@ export default function ExamAttempt() {
           pasteAttemptCount,
           candidateName: cName,
           candidateRollNumber: cRoll,
-          candidateYear: cYear,
-          candidateBranch: cBranch,
-          candidateSection: cSec,
         } = res.data;
 
         questionCacheRef.current.set(idx, q);
@@ -395,9 +428,6 @@ export default function ExamAttempt() {
         if (!initialLoadedRef.current) {
           if (cName) setCandidateNameState(cName);
           if (cRoll) setCandidateRollNumberState(cRoll);
-          if (cYear) setCandidateYearState(cYear);
-          if (cBranch) setCandidateBranchState(cBranch);
-          if (cSec) setCandidateSectionState(cSec);
 
           if (qrt) {
             Object.entries(qrt).forEach(([qId, secs]) => {
@@ -407,7 +437,6 @@ export default function ExamAttempt() {
 
           setTotalQuestions(t);
           setSettings(s);
-          setStartedAt(start);
           setAnswers(ans);
           answersRef.current = ans;
           setQuestionList(ql || []);
@@ -459,7 +488,7 @@ export default function ExamAttempt() {
     setLobbyError("");
     try {
       const res = await attemptApi.getLobby(attemptId);
-      const { examTitle, isClosed, startAt, endAt, settings: s, startedAt: start, accessCode, isLeaderboardPublished: lbPublished, candidateName: cName, candidateRollNumber: cRoll, candidateYear: cYear, candidateBranch: cBranch, candidateSection: cSec } = res.data;
+      const { examTitle, isClosed, startAt, endAt, settings: s, startedAt: start, accessCode, isLeaderboardPublished: lbPublished, candidateName: cName, candidateRollNumber: cRoll } = res.data;
       
       setLobbyData(res.data);
       setSettings(s);
@@ -468,13 +497,9 @@ export default function ExamAttempt() {
       if (examTitle) setExamTitleState(examTitle);
       if (cName) setCandidateNameState(cName);
       if (cRoll) setCandidateRollNumberState(cRoll);
-      if (cYear) setCandidateYearState(cYear);
-      if (cBranch) setCandidateBranchState(cBranch);
-      if (cSec) setCandidateSectionState(cSec);
       
       if (start) {
         setIsLobby(false);
-        setStartedAt(start);
         return;
       }
       
@@ -525,8 +550,7 @@ export default function ExamAttempt() {
   const handleStartExam = async () => {
     setSubmitting(true);
     try {
-      const res = await attemptApi.start(attemptId);
-      setStartedAt(res.data.startedAt);
+      await attemptApi.start(attemptId);
       setIsLobby(false);
     } catch (err) {
       alert(err.response?.data?.message || "Failed to start assessment");
@@ -660,6 +684,7 @@ export default function ExamAttempt() {
           selectedOptionIndex: q.type === "mcq" ? selOpt : null,
           code: q.type === "coding" ? c : "",
           language: q.type === "coding" ? lang : "",
+          fileName: q.type === "coding" ? getVirtualFileName(lang) : null,
           timeTakenSeconds,
           autoSubmitted: false,
           isDraft: true,
@@ -677,6 +702,7 @@ export default function ExamAttempt() {
               selectedOptionIndex: q.type === "mcq" ? selOpt : null,
               code: q.type === "coding" ? c : "",
               language: q.type === "coding" ? lang : "",
+              fileName: q.type === "coding" ? getVirtualFileName(lang) : null,
             };
             if (idx > -1) next[idx] = { ...next[idx], ...record };
             else next.push(record);
@@ -737,6 +763,7 @@ export default function ExamAttempt() {
           selectedOptionIndex: selectedOption,
           code: code,
           language: language,
+          fileName: question.type === "coding" ? getVirtualFileName(language) : null,
           timeTakenSeconds,
           autoSubmitted: false,
           isDraft: isDraftNavigation,
@@ -746,7 +773,7 @@ export default function ExamAttempt() {
         clearQuestionFromLocalBackup(question._id);
         setAutoSaveStatus("Saved");
       } else {
-        saveLocalBackup(code, selectedOption, selectedOptions, language);
+        saveLocalBackup(code, selectedOption, language);
       }
 
       // Update local answers copy to keep navigator state updated
@@ -759,6 +786,7 @@ export default function ExamAttempt() {
           selectedOptionIndex: selectedOption,
           code,
           language,
+          fileName: question.type === "coding" ? getVirtualFileName(language) : null,
         };
         if (idx > -1) {
           next[idx] = { ...next[idx], ...record };
@@ -773,7 +801,7 @@ export default function ExamAttempt() {
       }
     } catch (err) {
       console.error(err);
-      saveLocalBackup(code, selectedOption, selectedOptions, language);
+      saveLocalBackup(code, selectedOption, language);
       setSubmitError(
         err.response?.data?.message || "An error occurred while saving your answer. Please try again."
       );
@@ -842,7 +870,7 @@ export default function ExamAttempt() {
         questionId: question._id,
         code: code || "",
         language: activeLang,
-        customInput: enableCustomInput ? customInput : undefined
+        fileName: getVirtualFileName(activeLang),
       });
       setRunResults(res.data.results || []);
     } catch (err) {
@@ -1486,7 +1514,7 @@ export default function ExamAttempt() {
                         onClick={() => {
                           dirtyQuestionRef.current = true;
                           setSelectedOption(targetOptionIndex);
-                          scheduleLocalBackup(code, targetOptionIndex, selectedOptions, language);
+                          scheduleLocalBackup(code, targetOptionIndex, language);
                         }}
                         className={`text-left px-5 py-4 rounded-xl border transition-all flex items-center gap-4 ${
                           isQuestionTimeExpired 
@@ -1539,7 +1567,7 @@ export default function ExamAttempt() {
                     onClick={() => {
                       dirtyQuestionRef.current = true;
                       setSelectedOption(null);
-                      scheduleLocalBackup(code, null, selectedOptions, language);
+                      scheduleLocalBackup(code, null, language);
                     }}
                     disabled={selectedOption === null || isQuestionTimeExpired}
                     className="px-4 text-xs"
@@ -1692,9 +1720,20 @@ export default function ExamAttempt() {
                       value={language}
                       onChange={(e) => {
                         const newLang = e.target.value;
+                        if (newLang === language) return;
+                        const langMap = codeByQuestionLangRef.current.get(question._id) || {};
+                        langMap[language] = code;
+                        const nextCode =
+                          langMap[newLang] !== undefined
+                            ? langMap[newLang]
+                            : getDefaultStarterCode(question, newLang);
+                        langMap[newLang] = nextCode;
+                        codeByQuestionLangRef.current.set(question._id, langMap);
+
                         dirtyQuestionRef.current = true;
                         setLanguage(newLang);
-                        scheduleLocalBackup(code, null, [], newLang);
+                        setCode(nextCode);
+                        scheduleLocalBackup(nextCode, null, newLang);
                       }}
                       className="text-xs border border-line rounded-lg px-2.5 py-1.5 bg-card text-ink font-semibold"
                     >
@@ -1704,6 +1743,16 @@ export default function ExamAttempt() {
                         </option>
                       ))}
                     </select>
+
+                    {isJavaLang(language) && (
+                      <span
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent-soft border border-accent/25 text-accent font-mono text-xs font-semibold"
+                        title="Java source filename"
+                      >
+                        <span>📄</span>
+                        <span>{JAVA_FILENAME}</span>
+                      </span>
+                    )}
 
                     <div className="flex items-center gap-1 bg-card border border-line rounded-lg p-0.5">
                       <button
@@ -1724,6 +1773,16 @@ export default function ExamAttempt() {
                         A+
                       </button>
                     </div>
+
+                    <button
+                      type="button"
+                      disabled={isQuestionTimeExpired}
+                      onClick={() => setShowResetCodeModal(true)}
+                      className="px-2.5 py-1 border border-line text-xs font-semibold rounded-lg text-ink-secondary hover:text-ink hover:bg-card cursor-pointer disabled:opacity-50"
+                      title="Reset code to starter template"
+                    >
+                      ↺ Reset Code
+                    </button>
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -1764,7 +1823,8 @@ export default function ExamAttempt() {
                   {editorFullscreen && (
                     <div className="flex justify-between items-center px-3 sm:px-4 py-2 border-b border-line bg-surface gap-2 flex-wrap">
                       <span className="text-xs font-mono font-semibold">
-                        {settings.enableFullScreen ? "Code Editor" : "Monaco Editor"} [Fullscreen] - {language.toUpperCase()}
+                        {settings.enableFullScreen ? "Code Editor" : "Monaco Editor"} [Fullscreen] -{" "}
+                        {isJavaLang(language) ? JAVA_FILENAME : language.toUpperCase()}
                       </span>
                       <div className="flex items-center gap-2">
                         {/* Timer Display in Fullscreen Mode */}
@@ -1796,9 +1856,13 @@ export default function ExamAttempt() {
                     value={code}
                     onChange={(val) => {
                       const nextCode = val ?? "";
+                      const langMap = codeByQuestionLangRef.current.get(question._id) || {};
+                      langMap[language] = nextCode;
+                      codeByQuestionLangRef.current.set(question._id, langMap);
+
                       dirtyQuestionRef.current = true;
                       setCode(nextCode);
-                      scheduleLocalBackup(nextCode, null, [], language);
+                      scheduleLocalBackup(nextCode, null, language);
                     }}
                     onMount={handleEditorMount}
                     theme={editorTheme}
@@ -1934,8 +1998,7 @@ export default function ExamAttempt() {
                               {/* Test Case Tabs Side Panel */}
                               <div className="flex flex-row md:flex-col gap-1 overflow-x-auto md:overflow-y-auto shrink-0 md:w-36 border-b md:border-b-0 md:border-r border-line pb-2 md:pb-0 md:pr-2">
                                 {runResults.map((r, idx) => {
-                                  const isCustom = enableCustomInput;
-                                  const label = isCustom ? "Custom Case" : `Case ${idx + 1}`;
+                                  const label = `Case ${idx + 1}`;
                                   const isSelected = selectedTestCaseIdx === idx;
                                   return (
                                     <button
@@ -2026,7 +2089,7 @@ export default function ExamAttempt() {
                                         )}
 
                                         {/* Expected Output */}
-                                        {r.expectedOutput !== undefined && !enableCustomInput && (
+                                        {r.expectedOutput !== undefined && (
                                           <div className="flex flex-col gap-1">
                                             <span className="text-[10px] uppercase font-bold text-ink-secondary">Expected Output:</span>
                                             <pre className="bg-surface p-2.5 rounded-lg border border-line font-mono text-xs text-ink/85 overflow-x-auto min-h-[40px] max-h-[120px]">
@@ -2251,6 +2314,50 @@ export default function ExamAttempt() {
             >
               Close Navigator
             </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Reset Code Confirmation Modal */}
+      {showResetCodeModal && question && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-surface border border-line rounded-2xl p-6 shadow-2xl">
+            <h3 className="text-base font-bold text-ink mb-2">Reset Code?</h3>
+            <p className="text-sm text-ink-secondary leading-relaxed mb-6">
+              Resetting will replace your current{" "}
+              <span className="font-mono font-semibold text-ink">
+                {isJavaLang(language) ? JAVA_FILENAME : language.toUpperCase()}
+              </span>{" "}
+              code for this question with the default starter template.
+            </p>
+            <div className="flex gap-3 justify-end">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => setShowResetCodeModal(false)}
+                className="px-4 py-2 text-xs font-semibold"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                onClick={() => {
+                  const resetTemplate = getDefaultStarterCode(question, language);
+                  const langMap = codeByQuestionLangRef.current.get(question._id) || {};
+                  langMap[language] = resetTemplate;
+                  codeByQuestionLangRef.current.set(question._id, langMap);
+
+                  dirtyQuestionRef.current = true;
+                  setCode(resetTemplate);
+                  saveLocalBackup(resetTemplate, null, language);
+                  setShowResetCodeModal(false);
+                }}
+                className="px-4 py-2 text-xs font-bold"
+              >
+                Confirm Reset
+              </Button>
+            </div>
           </div>
         </div>
       )}

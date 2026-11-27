@@ -116,6 +116,113 @@ const decodeBase64 = (str) => {
   }
 };
 
+// Minimal zero-dependency ZIP archive builder (store method 0) for Judge0 additional_files
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c;
+  }
+  return table;
+})();
+
+const crc32 = (buf) => {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+};
+
+const buildZipBase64 = (files) => {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, content } of files) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const dataBuf = Buffer.from(content, "utf8");
+    const crc = crc32(dataBuf);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+
+    localParts.push(local, dataBuf);
+    centralParts.push(central);
+    offset += local.length + dataBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]).toString("base64");
+};
+
+const JAVA_MAIN_LAUNCHER = [
+  "public class Main {",
+  "    public static void main(String[] args) throws Exception {",
+  "        solution.main(args);",
+  "    }",
+  "}",
+  "",
+].join("\n");
+
+const buildJudge0SubmissionPayload = (sourceCode, languageId, testCase, options = {}) => {
+  const sub = {
+    language_id: languageId,
+    stdin: Buffer.from(testCase.input || "").toString("base64"),
+  };
+
+  // For Java (language_id 62) with solution.java / class solution:
+  // Ship student's exact untouched source as solution.java inside additional_files
+  // and use Main.java as the thin JVM entry launcher calling solution.main(args).
+  const isJava = languageId === 62;
+  const hasMainClass = /\b(?:public\s+)?class\s+Main\b/.test(sourceCode);
+  const hasSolutionClass = /\b(?:public\s+)?class\s+solution\b/.test(sourceCode);
+  const isSolutionFile = options.fileName === "solution.java" || hasSolutionClass;
+
+  if (isJava && isSolutionFile && !hasMainClass) {
+    sub.source_code = Buffer.from(JAVA_MAIN_LAUNCHER).toString("base64");
+    sub.additional_files = buildZipBase64([
+      { name: "solution.java", content: sourceCode },
+    ]);
+  } else {
+    sub.source_code = Buffer.from(sourceCode).toString("base64");
+  }
+
+  if (
+    testCase.expectedOutput !== undefined &&
+    testCase.expectedOutput !== null &&
+    testCase.expectedOutput !== ""
+  ) {
+    sub.expected_output = Buffer.from(testCase.expectedOutput).toString("base64");
+  }
+  return sub;
+};
+
 // Circuit-breaker tracking for local Judge0 instance
 let localJudge0UnreachableUntil = 0;
 const LOCAL_PROBE_COOLDOWN_MS = 5 * 60 * 1000; // 5-minute cool-down when local instance is offline
@@ -245,7 +352,7 @@ const runLocallyFallback = async (sourceCode, language, testCases) => {
   }
 };
 
-export const runAgainstTestCases = async (sourceCode, language, testCases) => {
+export const runAgainstTestCases = async (sourceCode, language, testCases, options = {}) => {
   // 1. Pre-flight input validation
   const normalizedLang = (language || "").toLowerCase().trim();
   const languageId = JUDGE0_LANGUAGE_MAP[normalizedLang];
@@ -284,27 +391,19 @@ export const runAgainstTestCases = async (sourceCode, language, testCases) => {
   const releaseLimiter = await limiter.acquire();
 
   try {
-    return await executeBounded(sourceCode, languageId, cases, language);
+    return await executeBounded(sourceCode, languageId, cases, language, options);
   } finally {
     releaseLimiter();
   }
 };
 
-const executeBounded = async (sourceCode, languageId, testCases, rawLanguageName) => {
+const executeBounded = async (sourceCode, languageId, testCases, rawLanguageName, options = {}) => {
   // Cap batch submissions to 20 (Judge0 batch size ceiling)
   const boundedTestCases = testCases.slice(0, 20);
 
-  const submissions = boundedTestCases.map((tc) => {
-    const sub = {
-      source_code: Buffer.from(sourceCode).toString("base64"),
-      language_id: languageId,
-      stdin: Buffer.from(tc.input || "").toString("base64"),
-    };
-    if (tc.expectedOutput !== undefined && tc.expectedOutput !== null && tc.expectedOutput !== "") {
-      sub.expected_output = Buffer.from(tc.expectedOutput).toString("base64");
-    }
-    return sub;
-  });
+  const submissions = boundedTestCases.map((tc) =>
+    buildJudge0SubmissionPayload(sourceCode, languageId, tc, options)
+  );
 
   const apiKey = (process.env.JUDGE0_API_KEY || "").trim();
   const baseHeaders = { "Content-Type": "application/json" };
