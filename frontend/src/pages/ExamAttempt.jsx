@@ -22,23 +22,65 @@ const MONACO_LANG_MAP = {
   rust: "rust",
 };
 
-const JAVA_FILENAME = "solution.java";
-const JAVA_STARTER_CODE = [
-  "class solution {",
-  "    public static void main(String[] args) {",
-  "",
-  "        // Write your code here",
-  "",
-  "    }",
-  "}",
-].join("\n");
+const normalizeEditorLang = (lang) => {
+  const l = (lang || "").toLowerCase().trim();
+  if (l === "c++" || l === "cpp17" || l === "cpp20") return "cpp";
+  if (l === "py" || l === "python3") return "python";
+  if (l === "js" || l === "node") return "javascript";
+  return l;
+};
 
-const isJavaLang = (lang) => (lang || "").toLowerCase().trim() === "java";
+const STARTER_FILES = {
+  java: {
+    fileName: "solution.java",
+    code: [
+      "class solution {",
+      "    public static void main(String[] args) {",
+      "",
+      "        // Write your code here",
+      "",
+      "    }",
+      "}",
+    ].join("\n"),
+  },
+  c: {
+    fileName: "solution.c",
+    code: [
+      "#include <stdio.h>",
+      "",
+      "int main() {",
+      "",
+      "    // Write your code here",
+      "",
+      "    return 0;",
+      "}",
+    ].join("\n"),
+  },
+  cpp: {
+    fileName: "solution.cpp",
+    code: [
+      "#include <iostream>",
+      "using namespace std;",
+      "",
+      "int main() {",
+      "",
+      "    // Write your code here",
+      "",
+      "    return 0;",
+      "}",
+    ].join("\n"),
+  },
+  python: {
+    fileName: "solution.py",
+    code: "# Write your code here",
+  },
+};
 
-const getVirtualFileName = (lang) => (isJavaLang(lang) ? JAVA_FILENAME : null);
+const getVirtualFileName = (lang) => STARTER_FILES[normalizeEditorLang(lang)]?.fileName || null;
 
 const getDefaultStarterCode = (questionObj, lang) => {
-  if (isJavaLang(lang)) return JAVA_STARTER_CODE;
+  const starter = STARTER_FILES[normalizeEditorLang(lang)];
+  if (starter) return starter.code;
   return questionObj?.starterCode?.[lang] || "";
 };
 
@@ -1744,13 +1786,13 @@ export default function ExamAttempt() {
                       ))}
                     </select>
 
-                    {isJavaLang(language) && (
+                    {getVirtualFileName(language) && (
                       <span
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-accent-soft border border-accent/25 text-accent font-mono text-xs font-semibold"
-                        title="Java source filename"
+                        title="Source filename"
                       >
                         <span>📄</span>
-                        <span>{JAVA_FILENAME}</span>
+                        <span>{getVirtualFileName(language)}</span>
                       </span>
                     )}
 
@@ -1824,7 +1866,7 @@ export default function ExamAttempt() {
                     <div className="flex justify-between items-center px-3 sm:px-4 py-2 border-b border-line bg-surface gap-2 flex-wrap">
                       <span className="text-xs font-mono font-semibold">
                         {settings.enableFullScreen ? "Code Editor" : "Monaco Editor"} [Fullscreen] -{" "}
-                        {isJavaLang(language) ? JAVA_FILENAME : language.toUpperCase()}
+                        {getVirtualFileName(language) || language.toUpperCase()}
                       </span>
                       <div className="flex items-center gap-2">
                         {/* Timer Display in Fullscreen Mode */}
@@ -1852,7 +1894,7 @@ export default function ExamAttempt() {
 
                   <Editor
                     height="100%"
-                    language={MONACO_LANG_MAP[language] || "plaintext"}
+                    language={MONACO_LANG_MAP[normalizeEditorLang(language)] || "plaintext"}
                     value={code}
                     onChange={(val) => {
                       const nextCode = val ?? "";
@@ -2326,7 +2368,7 @@ export default function ExamAttempt() {
             <p className="text-sm text-ink-secondary leading-relaxed mb-6">
               Resetting will replace your current{" "}
               <span className="font-mono font-semibold text-ink">
-                {isJavaLang(language) ? JAVA_FILENAME : language.toUpperCase()}
+                {getVirtualFileName(language) || language.toUpperCase()}
               </span>{" "}
               code for this question with the default starter template.
             </p>

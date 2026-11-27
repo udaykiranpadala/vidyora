@@ -454,7 +454,7 @@ export const getQuestionForAttempt = async (req, res) => {
         type: a.type,
         selectedOptionIndex: a.selectedOptionIndex,
         language: a.language,
-        fileName: a.fileName || (normalizeLangName(a.language) === "java" ? "solution.java" : null),
+        fileName: a.fileName || getVirtualFileName(a.language),
         code: a.code,
         pointsEarned: a.pointsEarned,
       })),
@@ -480,6 +480,15 @@ const normalizeLangName = (lang) => {
   if (l === "js" || l === "node") return "javascript";
   return l;
 };
+
+const VIRTUAL_FILE_NAMES = {
+  java: "solution.java",
+  c: "solution.c",
+  cpp: "solution.cpp",
+  python: "solution.py",
+};
+
+const getVirtualFileName = (lang) => VIRTUAL_FILE_NAMES[normalizeLangName(lang)] || null;
 
 // Run code against SAMPLE test cases only (instant feedback, not graded)
 export const runCode = async (req, res) => {
@@ -562,8 +571,7 @@ export const runCode = async (req, res) => {
       });
     }
 
-    const effectiveFileName =
-      normalizeLangName(activeLanguage) === "java" ? "solution.java" : fileName || null;
+    const effectiveFileName = getVirtualFileName(activeLanguage) || fileName || null;
 
     let results;
     let compileError = null;
@@ -649,11 +657,7 @@ export const submitAnswer = async (req, res) => {
       : 0;
     const effectiveType = type || question.type;
     const effectiveFileName =
-      effectiveType === "coding"
-        ? normalizeLangName(language) === "java"
-          ? "solution.java"
-          : fileName || null
-        : null;
+      effectiveType === "coding" ? getVirtualFileName(language) || fileName || null : null;
 
     let pointsEarned = 0;
     let testCaseResults = [];
@@ -873,8 +877,7 @@ export const completeAttempt = async (req, res) => {
         const q = qMap.get(ans.question.toString());
         if (!q || !q.testCases || q.testCases.length === 0) continue;
 
-        const ansFileName =
-          ans.fileName || (normalizeLangName(ans.language) === "java" ? "solution.java" : null);
+        const ansFileName = ans.fileName || getVirtualFileName(ans.language);
 
         if (queueSaturated) {
           enqueueDeferredGrading({

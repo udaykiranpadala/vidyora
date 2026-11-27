@@ -417,11 +417,16 @@ export default function ExamResults() {
                                     <div className="flex items-center justify-between">
                                       <strong className="text-ink-secondary block uppercase text-[10px] font-bold tracking-wider">Candidate Code Response:</strong>
                                       <div className="flex items-center gap-2">
-                                        {(answer?.fileName || answer?.language?.toLowerCase() === "java") && (
-                                          <span className="text-[10px] bg-card text-ink-secondary border border-line px-2 py-0.5 rounded font-mono font-semibold">
-                                            {answer?.fileName || "solution.java"}
-                                          </span>
-                                        )}
+                                        {(() => {
+                                          const lang = (answer?.language || "").toLowerCase().trim();
+                                          const fallbackName = lang === "java" ? "solution.java" : lang === "c" ? "solution.c" : lang === "cpp" || lang === "c++" ? "solution.cpp" : lang === "python" || lang === "py" || lang === "python3" ? "solution.py" : null;
+                                          const displayFile = answer?.fileName || fallbackName;
+                                          return displayFile ? (
+                                            <span className="text-[10px] bg-card text-ink-secondary border border-line px-2 py-0.5 rounded font-mono font-semibold">
+                                              {displayFile}
+                                            </span>
+                                          ) : null;
+                                        })()}
                                         {answer?.language && (
                                           <span className="text-[10px] bg-accent-soft text-accent border border-accent/20 px-2 py-0.5 rounded font-mono font-bold uppercase">
                                             Language: {answer.language}
